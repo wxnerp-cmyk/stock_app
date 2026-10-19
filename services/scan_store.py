@@ -51,15 +51,42 @@ KLINE_STORE_ENABLED = _env_flag("KLINE_STORE_ENABLED", "1")
 # 置 0 可一键回退旧行为(排错用)。
 KLINE_ROLL_REFRESH_ENABLED = _env_flag("KLINE_ROLL_REFRESH_ENABLED", "1")
 
-# 原子周期映射: 周/月/季由 day bar 派生(TqSdk 不支持 >86400, 且这是 lu 错档的根治点)
+# 原子周期映射: 【只有 1m/5m/day 需要向天勤订阅】, 其余全部由原子周期本地派生。
+# 🔴 [2026-10-19 派生制重构, 依据 tmp/probe_derive_v3.py 实测 100% 逐根一致]
+#   5m  -> 15m/30m/60m  天勤分桶规则 = 自然时钟向下取整(休市自然断桶, 末桶不足也成柱)
+#          实测 au2612 1666/856/497 根 bar_time+OHLC(含open) 全部一致;
+#          其中 60m 的 10:00 桶跨 10:15-10:30 休市合并(9根5m), 13:00 桶标签早于首根 13:30 —— 均与天勤一致。
+#   day -> week/month/quarter  pandas resample(周标签=周一, 月/季=期初), 实测 OHLC+量 逐根 100% 一致。
+#   1m 无法从 5m 派生(更细), 模板勾了 1m 就必须单独订阅 —— 这是唯一的例外。
 ATOMIC_OF = {
-    "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "60m": "60m",
+    "1m": "1m", "5m": "5m", "15m": "5m", "30m": "5m", "60m": "5m",
     "day": "day", "week": "day", "month": "day", "quarter": "day",
 }
+# 源周期 -> 天勤 duration(秒)。派生周期不在表内(其源由 SRC_OF 给出)。
 DUR = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600}
 # 日线不参与"按秒对齐"分支(它是自然日 bar, 不是等长窗口), 故不进 DUR。
 _DAY_DUR = 86400
-DERIVED = ("week", "month", "quarter")
+DERIVED = ("15m", "30m", "60m", "week", "month", "quarter")
+# 派生周期 -> 其源原子周期
+SRC_OF = {"15m": "5m", "30m": "5m", "60m": "5m",
+          "week": "day", "month": "day", "quarter": "day"}
+# 派生出 N 根目标周期, 源周期至少要多少根(安全上界: 每根目标柱最多含 factor 根源柱)。
+#   分钟: 一个 60m 桶最多 12 根 5m / 30m 最多 6 根 / 15m 最多 3 根(实测含跨休市合并桶)
+#   日线: 一周 5 个交易日 / 一月约 21 个 / 一季约 63 个
+DERIVE_FACTOR = {"15m": 3, "30m": 6, "60m": 12, "week": 5, "month": 21, "quarter": 63}
+# 源周期固定取数根数(天勤 K 线对象的缓存键含 count —— 必须【全局固定】, 否则改设置=新建对象,
+# 会把会话顶到静默失效阈值, 见 AUTO_BUDGET_OBJS 注释)。
+#   取值依据 = 各派生周期在 MAX 允许设置下的需求上界:
+#     5m : 60m 最大 833 根 x 12 = 10000(天勤序列硬上限, api.py:731 超过即截断) -> 取 3600
+#           (3600 根 5m 够派生出 300 根 60m / 600 根 30m / 1200 根 15m)
+#     day: quarter 最大 158 根 x 63 = 9954 -> 取 2000(约 8 年, 覆盖 week 400 / month 95 / quarter 31)
+#   设置里计算根数超过源深度时, 由 kline_settings.get_effective_calc_bars 按 factor 钳制并提示。
+SRC_FETCH_COUNT = {"1m": 600, "5m": 3600, "day": 2000}
+# ingest 取数的就绪等待上限(秒)。派生制的源序列比旧的 300 根长得多, 冷启动首拍
+# "新建对象 + 下载"可能超过页面口径的 6s; 返回 None 就本轮不写库, 只能等下一拍,
+# 会让首拍覆盖不全。实测 5m x 3600 / day x 2000 本身只要 0~3s, 15s 是留给
+# "会话正忙(多标的并发下载)"的余量, 且只在真的没就绪时才耗满。
+INGEST_WAIT_SEC = 15.0
 
 MIN_BARS = 45        # MACD(12,26,9) 种子纪律: <45 根必为种子垃圾(PVC 假金叉教训), 不出信号
 WIN = 300            # 读窗根数(与实时扫描 count=300 同键, 覆盖 MA60+lookback30=90)
@@ -179,7 +206,10 @@ def _ind_from_store(symbol, period, bars):
     """
     atomic = ATOMIC_OF.get(period, period)
     if atomic != period:
-        return None            # 派生周期: 现算(库中无派生 bar)
+        return None            # 派生周期: 现算(库里只有源周期的 ind, 粒度不同不可混用)
+        # 🔴 2026-10-19 派生制: 15m/30m/60m 现在也走这条分支(与周/月/季同理)——
+        #    库里存的是 5m 的指标, 拿去算 60m 的 MACD 会整体错档。
+        #    代价 = 每拍现算 compute_all(300 根 pandas ewm, 亚毫秒级), 可接受。
     try:
         from services import kline_store as ks
         n = len(bars)
@@ -199,6 +229,35 @@ def _ind_from_store(symbol, period, bars):
         return ind or None
     except Exception:
         return None
+
+
+def _derive_from_intraday(src_bars, period, count):
+    """由 5m 仓库派生 15m/30m/60m(自然时钟向下取整, 与天勤分桶规则完全一致)。
+
+    🔴 规则来源: tmp/probe_bucket_rule.py 实证反推 + tmp/probe_derive_v3.py 逐根对账。
+       天勤分钟桶 = floor(bar_time 到 dur), 【不是】按时段起点累加, 也【不是】按品种时段表:
+         - 休市时段没有 bar, 自然断桶(10:15-10:30 不产生任何桶);
+         - 末桶不足 dur 也成柱(30m 的 10:00 桶只有 3 根 5m);
+         - 桶内跨休市合并(60m 的 10:00 桶含 10:00~10:10 + 10:30~10:55 共 9 根);
+         - 标签是桶起点而非首根 bar(60m 下午标签 13:00, 其首根 5m 是 13:30)。
+       聚合: open=first / high=max / low=min / close=last / volume=sum。
+    输入 src_bars: df(index=bar_time 北京时间), 含 open/high/low/close/volume。
+    """
+    secs = DUR.get(period)
+    if not secs:
+        return None
+    df = src_bars.copy()
+    if df.empty:
+        return None
+    step = int(secs) * 10 ** 9
+    ns = pd.to_datetime(df.index).astype("int64")
+    df["_bt"] = pd.to_datetime((ns // step) * step)
+    df = df.set_index("_bt")
+    agg_map = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    agg = df.resample(pd.Timedelta(seconds=secs)).agg(agg_map).dropna(subset=["close"])
+    agg = agg.tail(count)
+    agg.index.name = "bar_time"        # _bars_to_df 依赖该索引名(取仓库窗口时索引即 bar_time)
+    return agg
 
 
 def _derive_from_daily(daily_bars, period, count):
@@ -226,25 +285,28 @@ def load_window(symbol, period, cutoff=None, win=None):
     """读该周期在 cutoff(已收盘上界)之前的定稿窗口。返回 bars(df, index=bar_time) 或 None。
 
     窗口根数来自设置「计算根数」(services/kline_settings):
-      - 原子周期: 直接取用户配置的根数;
-      - 派生周期(周/月/季): 由日线重采样, 读日线的根数 = 计算根数 x 换算系数,
-        再受日线深度钳制(kline_settings.get_effective_calc_bars)。
+      - 原子周期(1m/5m/day): 直接取用户配置的根数;
+      - 派生周期(15m/30m/60m 由 5m; 周/月/季 由 day): 先按换算系数从【源周期】多读,
+        再本地派生, 最后 tail 到该周期的计算根数。源深度不足时以实际派出的根数为准
+        (kline_settings.get_effective_calc_bars 已按同一系数提前钳制并在设置面板提示)。
     """
     from services import kline_settings as ks_set
     cutoff = cutoff if cutoff is not None else _closed_cutoff(period)
-    atomic = ATOMIC_OF.get(period, period)
-    n_out = None          # 该周期最终保留多少根(= 计算根数)
+    src = SRC_OF.get(period, period)      # 该周期的数据源原子周期
+    n_out = None                            # 该周期最终保留多少根(= 计算根数)
     if win is None:
         eff = ks_set.get_effective_calc_bars(period)   # 该周期实际可用根数
         n_out = eff if eff > 0 else WIN
         if period in DERIVED:
-            # 读日线的根数要够派生出 n_out 根该周期
-            factor = {"week": 5, "month": 21, "quarter": 63}[period]
-            win = max(60, min(WIN_DERIVED, n_out * factor))
+            # 读源周期的根数要够派生出 n_out 根该周期(上界=源周期实际取数深度,
+            # 天勤给不满时 get_bars 返回多少就是多少, 派生后不足 n_out 根按实际根数判定)
+            factor = DERIVE_FACTOR[period]
+            cap = SRC_FETCH_COUNT.get(src, WIN)
+            win = max(factor, min(cap, n_out * factor))
         else:
             win = n_out
     try:
-        bars = ks.get_bars(symbol, atomic, count=win)
+        bars = ks.get_bars(symbol, src, count=win)
     except Exception as e:
         _set_error(f"get_bars {symbol}/{period}: {e}")
         return None
@@ -255,39 +317,71 @@ def load_window(symbol, period, cutoff=None, win=None):
     if bars.empty:
         return None
     if period in DERIVED:
-        # tail 的长度是"该周期"的根数(不是日线的根数)
-        bars = _derive_from_daily(bars, period, n_out or WIN)
+        # tail 的长度是"该周期"的根数(不是源周期的根数)
+        fn = _derive_from_intraday if SRC_OF[period] == "5m" else _derive_from_daily
+        bars = fn(bars, period, n_out or WIN)
         if bars is None or bars.empty:
             return None
     return bars
 
 
 # ---------------------------------------------------------------- 取数: 天勤 -> 仓库
+# 同一源周期被多个周期共享(15m/30m/60m 共用 5m 源; 周/月/季 共用 day 源), 而每个周期
+# 各有一条监控线程 —— 同一拍里会对同一 (symbol, src) 重复调用 ingest。用一个短 TTL
+# 折叠同时刻的重复调用(只省重复的 df copy + coverage 查询, 不影响任何周期的判定节奏:
+# 每条线程自己的间隔 >= 5s, TTL=3s 不会把自己的下一拍也挡掉)。
+_INGEST_LOCK = threading.Lock()
+_INGEST_LAST = {}          # (symbol, src) -> 上次真正取数的时刻
+_INGEST_TTL = 3.0          # 秒
+
+
+def _ingest_guard_take(symbol, src):
+    """本拍是否该由本调用真正取数。TTL 内重复调用返回 False(= 跳过, 幂等无副作用)。"""
+    key = (symbol, src)
+    now = time.time()
+    with _INGEST_LOCK:
+        last = _INGEST_LAST.get(key) or 0.0
+        if now - last < _INGEST_TTL:
+            return False
+        _INGEST_LAST[key] = now
+        return True
+
+
 def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
     """把该标的该周期"新收盘"的 bar 写进仓库。返回写入根数。
 
     天勤是推送模型: _fetch_kline_df 只读内存序列, 无网络往返。
 
-    🔴 count 必须【固定 WIN=300】, 不得跟随设置里的「计算根数」变化!
+    🔴 派生制(2026-10-19): 15m/30m/60m 不再各自订阅, 而是【统一取 5m 源】,
+       周/月/季 统一取 day 源(派生在 load_window 本地做, 实测与天勤直取逐根一致)。
+       因此每个标的每拍只可能新增 1m/5m/day 三个对象, 与模板勾了几个周期无关 ——
+       这正是"全市场 87 只主连 = 174 个对象"能装进预算的原因。
+
+    🔴 count 必须【固定 SRC_FETCH_COUNT[源周期】, 不得跟随设置里的「计算根数」变化!
        原因: 天勤 K 线对象的缓存键含 count, 改 count = 新建订阅对象。
        2026-10-13 实锤: 补扫用 400 而实时用 300, 每标的多 2~4 个对象,
        60 只主连直接把监控槽打到 420/420 天勤静默失效阈值, 15m 起不来、会话冻死。
-       正确分工: ingest 固定拉 300 根(与实时扫描同键, 零新增订阅) -> 落仓库;
-                 判定时按设置「计算根数」从【仓库】读(仓库是持久层, 500/1500 根都读得到)。
+       正确分工: ingest 按【源周期固定根数】取 -> 落仓库;
+                 判定时按设置「计算根数」从【仓库】读(仓库是持久层, 取多少都读得到)。
        这样用户把计算根数调到 500/1000 也只是多读库, 不会多占天勤订阅。
     🔴 count_override 仅给【尾盘补齐】(backfill_intraday_tail) 用: 用不同 count 强制新建
        kline 对象(绕过日内创建的陈旧对象, 该对象对不活跃合约尾盘 bar 未及时更新), 一次性抓取
        已固化的尾盘。属"一次性 transient 对象", 用完释放, 不占持续订阅。
     """
-    cutoff = cutoff if cutoff is not None else _closed_cutoff(period)
+    src = SRC_OF.get(period, period)
+    # cutoff 用【源周期】的收盘边界: 派生周期的 cutoff 更粗(如 15m 在 10:20 的 cutoff=10:00),
+    # 直接沿用会漏掉已收盘的 5m bar(10:05/10:10/10:15)。多写入是安全的 ——
+    # load_window 会按【该周期】自己的 cutoff 再过滤一次, 成型柱永远进不了判定窗口。
+    if cutoff is None or period in DERIVED:
+        cutoff = _closed_cutoff(src)
+    if count_override is None and not _ingest_guard_take(symbol, src):
+        return 0
     try:
         from services import futures_kline as fk
-        _count = count_override if count_override else WIN
-        # 派生周期(week/month/quarter)与 day 同口径拉日线(ATOMIC_OF 归并, 见下):
-        # 2026-10-17 修复: 此前写 DUR[period], 派生周期不在 DUR -> KeyError 被静默吞,
-        # 每轮 ingest 白抛一次异常并污染 stats.last_error(数据靠 day 线程灌, 功能未断)。
-        _dur = DUR[period] if period in DUR else _DAY_DUR
-        df, real = fk._fetch_kline_df(slot, symbol, _dur, _count)
+        _count = count_override if count_override else SRC_FETCH_COUNT.get(src, WIN)
+        _dur = DUR[src] if src in DUR else _DAY_DUR
+        df, real = fk._fetch_kline_df(slot, symbol, _dur, _count,
+                                      deadline_sec=INGEST_WAIT_SEC, allow_short_history=True)
     except Exception as e:
         _set_error(f"fetch {symbol}/{period}: {e}")
         return 0
@@ -299,7 +393,7 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
         d = d[d["_bt"] <= pd.Timestamp(cutoff)]        # 只留已收盘
         if d.empty:
             return 0
-        atomic = ATOMIC_OF.get(period, period)
+        atomic = src
         # ---------------------------------------------------------------- 换月检测(2026-10-17)
         # 天勤主连 K 线 = 当前主力合约的完整历史(无拼接): 换月后实时口径整体切换为
         # 新合约价格, 而 ingest 是增量语义(只写 >coverage.max_time 的新 bar),
@@ -351,7 +445,7 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
             })
         if not rows:
             return 0
-        ks.upsert_bars(symbol, ATOMIC_OF.get(period, period), rows)
+        ks.upsert_bars(symbol, atomic, rows)
         # 🔴 2026-10-15 修复(性能 P0): 写完 bar 必须刷新 coverage。
         # coverage.max_time 是"增量过滤"的唯一依据(见上 cov/max_time -> d['_bt'] > last)。
         # 此前实时 ingest 链路从不调 refresh_coverage(只在 tmp/backfill_*.py 离线脚本与
@@ -359,17 +453,17 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
         # KQ.m@SHFE.cu 1m: bar 表已到 13:34/880根, coverage 却是 00:59/740根) ->
         # 每轮 ingest 都把全部历史 bar 判定为"新"重复重写 + recompute_forward 全量重算指标
         # (420 组合 x 每轮 -> 摄入极慢, 页面看起来"没数据")。
-        # 口径说明: ATOMIC_OF 把 week/month/quarter 归并到 day, coverage 只有一个 day 行,
-        # 派生周期不再单列 coverage —— get_coverage 侧按 ATOMIC_OF 归一, 保持一致。
+        # 口径说明: 派生周期与源周期共用同一份 bar/ind/coverage(atomic = src),
+        # coverage 只有一个 5m 行与一个 day 行 —— 派生周期不再单列。
         try:
-            ks.refresh_coverage(symbol, ATOMIC_OF.get(period, period))
+            ks.refresh_coverage(symbol, atomic)
         except Exception as _ce:
             _set_error(f"coverage {symbol}/{period}: {_ce}")
         # 指标层补算(仓库 MACD 是审计/对账用; 判定侧自己按读窗重算, 不依赖此表)。
         # 2026-10-15: 改用 calc_incremental(幂等, 只写"表中缺失"的行)。
         # 原先调 recompute_forward —— 它每轮都对全部 ~800 根重算并 upsert 全部行,
         # 420 组合热路径上是纯浪费; 两者口径逐位一致(都取全窗 compute_all)。
-        ks.calc_incremental(symbol, ATOMIC_OF.get(period, period))
+        ks.calc_incremental(symbol, atomic)
         # 换月跟踪: 重灌成功才记录主力名(失败时 roll 不更新 -> 下次继续触发重刷)
         if KLINE_ROLL_REFRESH_ENABLED and real:
             try:

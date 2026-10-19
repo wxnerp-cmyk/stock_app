@@ -554,13 +554,26 @@ def _today_backfill_work(tday):
         _bf_periods = _auto_period_priority(_bf_periods)
         print(f"[补扫] 本次补扫周期 = {','.join(_bf_periods)}"
               + ("" if not _backfill_allowed else " (模板并集口径)"))
+        # 🔴 [2026-10-19 派生制] 补扫也走"源周期取数 + 本地派生", 否则每个派生周期都会
+        #   各订一个 K 线对象(独立会话 9 周期 x N 标的 也会被顶爆, 且与实时口径不一致)。
+        #   _bf_cache: (sym, 源周期) -> df, 同一次补扫内复用(源序列是推送模型, 读内存零成本)。
+        _bf_cache = {}
         for p in _bf_periods:
             with _BACKFILL_LOCK:
                 if _BACKFILL.get("date") != tday_s:
                     return                    # 交易日已翻页, 放弃剩余
                 _BACKFILL["progress"] = "扫描 %s 周期" % p
             cfg = PERIODS.get(p, PERIODS["day"])
-            count = int(cfg.get("count") or 500)
+            # 该周期的数据源(15m/30m/60m <- 5m; 周/月/季 <- day; 1m/5m/day 自身)
+            _src = _SOURCE_OF_PERIOD.get(p, p)
+            _src_cfg = PERIODS.get(_src, cfg)
+            # 源根数与实时 ingest 严格同源(scan_store.SRC_FETCH_COUNT): 补扫判定的窗口
+            # 长度必须与实时一致, 否则同一天同一根 bar 会出现"补扫判出/实时不判"的口径差。
+            try:
+                from services import scan_store as _sst_mod
+                count = int(_sst_mod.SRC_FETCH_COUNT.get(_src) or _src_cfg.get("count") or 500)
+            except Exception:
+                count = int(_src_cfg.get("count") or 500)
             # 2026-10-15 修复: 已收盘闸门用的周期时长(传给 _intraday_bar_closed)。
             _period_dur = int(cfg.get("duration") or 86400)
             # 本周期补扫下界: 分钟/小时=服务启动时刻; day/week/month/quarter=当前 bar 起点
@@ -575,7 +588,15 @@ def _today_backfill_work(tday):
                             continue          # 对齐混合档: 主连/子合约都只扫【设置里勾选的周期】
                         _tech_yield()          # 技术分析页活跃 -> 本标的延后(页面优先用天勤)
                         q = api.get_quote(sym)     # 同步等首包; 同 symbol 跨周期复用缓存
-                        df = api.get_kline_serial(sym, int(cfg["duration"]), data_length=count)
+                        ck = (sym, _src)
+                        sdf = _bf_cache.get(ck)
+                        if sdf is None:
+                            sdf = api.get_kline_serial(sym, int(_src_cfg["duration"]),
+                                                       data_length=count)
+                            _bf_cache[ck] = sdf
+                        df = _derive_period_df(sdf, p) if _src != p else sdf
+                        if df is None or len(df) == 0:
+                            continue
                     except Exception:
                         continue
                     real = (getattr(q, "underlying_symbol", None) or sym)
@@ -878,15 +899,37 @@ def kline_source_spec(symbol, duration, count):
     return duration, count
 
 
-def _fetch_kline_df(slot, symbol, duration, count, end_dt=None):
+def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0,
+                    allow_short_history=False):
     """取 K 线 DataFrame (最多 count 行, 不被 market_data 的 50 截断)。返回 (df, real_symbol)。
-    end_dt: 翻页用, 传入时取该时间之前 count 根。"""
+    end_dt: 翻页用, 传入时取该时间之前 count 根。
+    deadline_sec: 就绪等待上限(秒)。默认 6s 是页面/同步取数的口径(页面要快);
+      后台 ingest 传更大值 —— 派生制的源序列很长(5m 3600 根 / day 2000 根),
+      冷启动首拍新建对象+下载可能超过 6s, 一旦返回 None 本轮就不写库,
+      只能等下一拍重试(自愈但会让"首拍覆盖不全", 故 ingest 放宽到 15s)。
+      实测(tmp/probe_kline_count_timing.py): 5m x 3600 根 3s 给满, 8 只并发也是瞬时;
+      day x 2000 根瞬时给满(主连历史上限 2618 根, 2016 年起)。
+
+    🔴 allow_short_history(仅 ingest 用, 默认 False —— 页面口径不许放宽):
+       请求 count 根但该标的【历史就这么多】时(如 GFEX.ps 主连 2024-12 上市,
+       日线只有 436 根而我们请求 2000 根), 天勤会把前 1564 行留成 NaN 且永远填不上,
+       "首根有效(head_ok)"这一条就永远不成立 -> 死等 deadline 返回 None ->
+       该品种的 day 源完全失效(week/month/quarter 随之全空)。
+       放开后判据 = 【根数连续稳定】(head_ok 时 0.4s, 不 head_ok 时 1.5s), 即
+       "下载已经停了"就放行。
+       为什么对 ingest 安全:
+         ① ingest 只写【已收盘】bar(cutoff 过滤), 短历史不会制造成型柱幻影
+            —— 幻影的根因是"判了正在形成的 bar", 与历史长短无关;
+         ② ingest 是增量的(只写 > coverage.max_time), 下一拍会继续补, 仓库逐步变深;
+         ③ 判定侧还有 MIN_BARS=45 的 MACD 种子门槛, 不足 45 根直接不出信号。
+       页面仍走严格判据(短序列页面可以显示"加载中", 后台不行 —— 后台不写就永远补不上)。
+    """
     if slot is None or slot.client is None or slot.client.api is None:
         return None, symbol
     k, real = slot._get_kline_obj(symbol, duration, count, end_dt=end_dt)
     if k is None:
         return None, real
-    deadline = time.time() + 6
+    deadline = time.time() + max(1.0, float(deadline_sec or 6.0))
     # 2026-10-12 就绪判定加固(根因: PVC 主连 10-12 09:38 冷启动假金叉事故):
     # 旧逻辑只看"最后一根 bar 有效"(_kline_ready) —— 部分填充的序列末根总是有效,
     # 于是带病继续算, MACD 被种子 EMA 主导(DIF=42.23 vs 真实 27.64)产出假信号并落库。
@@ -913,10 +956,14 @@ def _fetch_kline_df(slot, symbol, duration, count, end_dt=None):
             if cur >= count and head_ok:
                 ready = True
                 break
-            if head_ok and cur == prev_len:
+            # 稳定判定: 根数连续不变 = 天勤下载已停。
+            #   head_ok 时 0.4s(原行为, 不变); 否则仅 allow_short_history 走 1.5s
+            #   (该标的历史就这么多, 首根永远填不上, 见函数 docstring 的说明)。
+            stable_need = 0.4 if head_ok else (1.5 if allow_short_history else 0)
+            if stable_need and cur == prev_len:
                 if stable_at is None:
                     stable_at = time.time()
-                if time.time() - stable_at >= 0.4:
+                if time.time() - stable_at >= stable_need:
                     ready = True
                     break
             else:
@@ -1014,6 +1061,54 @@ def fetch_kline_df_batch(slot, symbols, duration, count, wait=25.0):
     for sp, obj in pending:      # 超时未就绪: 不阻塞整批, 该只记 None(下一轮/明天会补)
         out[sp[0]] = None
     return out
+
+
+def _derive_period_df(src_df, period):
+    """天勤 K 线序列 -> 派生周期 df(自然时钟 floor / 日历重采样), 与 scan_store 同口径。
+
+    用于【补扫】独立会话: 那里拿不到仓库, 只能在天勤内存序列上本地派生。
+    🔴 分钟线分桶规则 = 自然时钟向下取整(休市自然断桶, 末桶不足也成柱)——
+       实测 au2612 15m/30m/60m 与天勤直取 bar_time+OHLC 逐根 100% 一致
+       (tmp/probe_derive_v3.py); 周/月/季沿用 _resample_daily 的 resample 口径。
+    输入/输出列与 _fetch_kline_df 一致(datetime = UTC 纳秒 int64)。
+    """
+    if src_df is None or len(src_df) == 0:
+        return None
+    try:
+        d = src_df.copy()
+        d = d[d["datetime"] > 0]
+        if d.empty:
+            return None
+        loc = _dt_local(d["datetime"])
+        agg_map = {"open": "first", "high": "max", "low": "min",
+                   "close": "last", "volume": "sum"}
+        if "open_interest" in d.columns:
+            agg_map["open_interest"] = "last"
+        secs = {"15m": 900, "30m": 1800, "60m": 3600}.get(period)
+        if secs:
+            # 自然时钟向下取整: 用本地墙钟的"日内时刻"做 floor, 跨日边界由日期部分保证
+            step = pd.Timedelta(seconds=secs)
+            d["_k"] = loc.dt.floor(step)
+        else:
+            freq = {"week": "W", "month": "MS", "quarter": "QS"}.get(period)
+            if not freq:
+                return d
+            d["_k"] = loc.dt.floor(freq)
+        agg = (d.set_index("_k").resample(pd.Timedelta(seconds=secs) if secs else
+                                           {"week": "W", "month": "MS", "quarter": "QS"}[period])
+                .agg(agg_map).dropna(subset=["close"]))
+        if period == "week":
+            # pandas 'W' = 周日结束, 减 6 天对齐到中国习惯的周一(同 _resample_daily)
+            agg.index = agg.index - pd.Timedelta(days=6)
+        agg = agg.reset_index()
+        agg["datetime"] = agg["_k"].dt.tz_convert("UTC").astype("int64")
+        cols = ["datetime", "open", "high", "low", "close", "volume"]
+        if "open_interest" in agg.columns:
+            cols.append("open_interest")
+        return agg[cols].dropna(subset=["close"])
+    except Exception as e:
+        print(f"[派生] {period} 派生失败(退回源序列): {e}")
+        return src_df
 
 
 def _resample_daily(slot, symbol, freq, count, end_dt=None):
@@ -4048,19 +4143,25 @@ AUTO_PERIODS = ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarte
 # 2026-09-28 隔离: 监控改用独立账户(monitor 角色)连接, 与技术分析账户物理隔离,
 # 不再与分析抢同一条连接的订阅容量 -> 预算恢复 420(监控池 cap 自动 60 只), 分析连接 100% 干净。
 AUTO_BUDGET_OBJS = 420
-# 每个标的占用的 K 线对象数(与 PERIODS 对齐):
-#   1m/5m/15m/30m/60m 各 1 个(count=500)      = 5
-#   日线 1 个(86400, count=500)                = 1
-#   周/月/季 共用 1 个(86400, daily_count=2000) = 1
-AUTO_OBJS_PER_SYMBOL = 7
-# 启动某周期时"每个标的"新增的对象数(周/月/季 复用同一个日线对象, 不额外占用)
-_AUTO_COST_BY_PERIOD = {"1m": 1, "5m": 1, "15m": 1, "30m": 1, "60m": 1,
-                        "day": 1, "week": 1, "month": 0, "quarter": 0}
+# 🔴 [2026-10-19 派生制重构] 每个标的占用的 K 线对象数, 由【源周期】决定, 与模板勾了几个周期无关:
+#   1m  1 个(600 根)                      —— 1m 比 5m 更细, 无法派生, 模板勾了才起
+#   5m  1 个(3600 根)                     —— 15m/30m/60m 全部由它本地派生(实测逐根一致)
+#   day 1 个(2000 根)                     —— 周/月/季 全部由它本地重采样
+#   派生周期(15m/30m/60m/week/month/quarter) = 0 个, 复用源对象
+#   => 每只主连最多 3 个对象(勾了 1m 时)/ 2 个(只勾 5m+day) / 1 个(只勾日线系)
+#   全市场 87 只主连 x 2 = 174 个对象, 相对旧的 "60 只 x 7 = 420 打满" 覆盖扩大 45%。
+AUTO_OBJS_PER_SYMBOL = 2
+# 启动某周期时"每个标的"新增的对象数(派生周期复用源周期对象, 不额外占用)
+_AUTO_COST_BY_PERIOD = {"1m": 1, "5m": 1, "15m": 0, "30m": 0, "60m": 0,
+                        "day": 1, "week": 0, "month": 0, "quarter": 0}
+# 周期 -> 其源周期(2026-10-19 派生制; 口径与 scan_store.SRC_OF 一致, 此处独立定义避免循环 import)
+_SOURCE_OF_PERIOD = {"15m": "5m", "30m": "5m", "60m": "5m",
+                     "week": "day", "month": "day", "quarter": "day"}
 # [2026-10-09] 周期起动优先级(重→轻, 数字小=先起)。仅影响"同一拍起哪个周期"的顺序,
 # 不改模板勾选口径、不改是否监控。原因见 _auto_tick 内 todo 处的注释:
-#   周/月/季 cost=0(复用日线对象)最便宜 -> 最先; 分钟线每周期每标的各占 1 个对象最贵 -> 最后。
-_AUTO_PERIOD_PRIORITY = ["month", "quarter", "day", "week",
-                        "60m", "30m", "15m", "5m", "1m"]
+#   派生周期 cost=0(复用源对象)最便宜 -> 最先; 1m/5m/day 各占 1 个对象最贵 -> 最后。
+_AUTO_PERIOD_PRIORITY = ["day", "5m", "week", "month", "quarter",
+                        "60m", "30m", "15m", "1m"]
 
 
 def _auto_period_priority(periods_cfg=None):
@@ -4097,8 +4198,12 @@ KLINE_BUDGET = AUTO_BUDGET_OBJS  # 运行期守卫: 已建对象 + 本轮新增 
 #   - 子合约按"距到期近"排序(近月流动性最好、最贴近看盘), 再按品种轮转保公平;
 #   - 池指纹带子合约, 模板变更能触发重建。
 # 开关: AUTO_SUB_ENABLED=0 可一键回退到纯主连(环境变量, 便于排错对比)。
-# ============================================================
-AUTO_SUB_ENABLED = True
+# 🔴 [2026-10-19 用户裁定: "不要子合约了"] AUTO_SUB_ENABLED=False, 监控池只留主连。
+#   起因(多晶硅 ps 实锤): 子合约按"最近到期月"选(ps2610 已临近交割、今日零成交平线),
+#   而 ps 主力月早已切到 2611 -> 监控跑在僵尸合约上, 天勤显示的 11:15 金叉永远报不出来
+#   (我们实算 ps2611 同根 DIF 63.34/DEA 55.56 与天勤逐位一致, 算法无误, 是覆盖缺口)。
+#   主连 KQ.m@EX.PC 天生跟随换月(它就是当前主力的行情), 无需选月, 天然规避该问题。
+AUTO_SUB_ENABLED = False
 # [2026-10-15 用户裁定] 子合约周期不再硬编码 30m/60m/day 三档, 改为【跟着设置走】:
 #   取"模板已勾选的周期"(扫描面板勾什么就监控什么), 再按对象预算裁剪;
 #   若模板勾了全部 9 周期, 9 个都跑(预算够), 若只勾 1m/5m, 子合约就只跑 1m/5m。
@@ -4154,7 +4259,7 @@ def _sub_contract_symbols(cand_products, budget_objs_left, per_objs=None):
     if str(os.environ.get("AUTO_SUB_ENABLED", "1")).strip().lower() in ("0", "false", "no", "off"):
         return []
     if not per_objs:
-        per_objs = sum(max(0, _AUTO_COST_BY_PERIOD.get(p, 1)) for p in _sub_periods()) or 1
+        per_objs = _objs_for_periods(_sub_periods())
     n_period = max(1, per_objs)
     max_n = SUB_MAX_SYMBOLS if SUB_MAX_SYMBOLS > 0 else budget_objs_left // n_period
     if max_n <= 0:
@@ -4264,18 +4369,82 @@ def _sub_contract_symbols(cand_products, budget_objs_left, per_objs=None):
     return picked
 
 
+def _interleave_by_exchange(main_syms):
+    """主连列表按【交易所轮转】交错重排(第 1 轮每交易所各出 1 只, 第 2 轮再各出 1 只…)。
+
+    🔴 [2026-10-19] 纯主连池按【固定交易所顺序】截断会导致"后面的交易所整族饿死":
+      _get_main_contracts() 的 order = [SHFE, INE, DCE, CZCE, GFEX, CFFEX],
+      而 K 线对象预算 420 / 每只 7 对象 -> 上限 60 只, 实测 SHFE20+INE5+DCE15+CZCE20
+      刚好吃满 60, **GFEX(多晶硅/工业硅/碳酸锂)与 CFFEX(股指/国债)一个主连都进不了池**
+      —— 多晶硅主连 KQ.m@GFEX.ps 缺席, 只能靠子合约施舍名额, 而那正是僵尸月问题的来源。
+      改为轮转交错后, 任意前缀都保证各交易所有覆盖, 截断不再饿死尾部交易所。
+    """
+    by_ex = {}
+    for s in main_syms or []:
+        ex = str(s).split("@", 1)[-1].partition(".")[0] or "?"
+        by_ex.setdefault(ex, []).append(s)
+    out, idx, progressed = [], 0, True
+    while progressed:
+        progressed = False
+        for ex, lst in by_ex.items():
+            if idx < len(lst):
+                out.append(lst[idx])
+                progressed = True
+        idx += 1
+    return out
+
+
+def _new_objs_cost(running, want, n_syms):
+    """本轮启动 want 这些周期会【真正新建】多少个 K 线对象 = 新增源周期数 x 标的数。
+
+    派生制(2026-10-19)的口径纪律: 判定读的是源周期的对象, 所以:
+      * 已在跑周期占用的源周期 -> 不重复计(15m/30m/60m 共用同一个 5m 对象);
+      * want 里的派生周期若其源尚未被任何在跑周期覆盖 -> 计入(该派生线程会自己去取源);
+      * 同一源在 want 内出现多次 -> 只计一次。
+    """
+    covered = {_SOURCE_OF_PERIOD.get(p, p) for p in (running or [])}
+    new_src = set()
+    for p in (want or []):
+        src = _SOURCE_OF_PERIOD.get(p, p)
+        if src not in covered:
+            new_src.add(src)
+    return len(new_src) * max(0, int(n_syms or 0))
+
+
+def _source_periods_of(periods):
+    """一组周期实际需要向天勤订阅的【源周期】集合(派生制: 15m/30m/60m -> 5m, 周/月/季 -> day)。
+
+    这是对象预算核算的唯一依据: 同一只标的被 6 个周期共享, 也只占 1~2 个 K 线对象。
+    """
+    out = []
+    for p in periods or []:
+        src = _SOURCE_OF_PERIOD.get(p, p)
+        if src and src not in out:
+            out.append(src)
+    return out
+
+
+def _objs_for_periods(periods):
+    """这些周期一共要占多少个 K 线对象 = 源周期个数(1m/5m/day 各 1 个)。"""
+    return max(1, len(_source_periods_of(periods)))
+
+
 def _monitor_symbols():
     """监控标的池 —— 自动监控与手动监控共用的【唯一口径】。
 
-    2026-09-24 用户需求: 「监控所有的期货; 自己判断时间, 慢就保留主连但显示月份(如 2610)」。
-    实测(tmp_perf_all_contracts.py, zhubajie 会话): 全市场未到期月份合约 936 只,
-    建 K 线本身很快(0.10s/个), 但【K 线对象是硬约束】: 936×~7 周期 ≈ 6000+ 对象,
-    远超天勤会话图表上限(~500, MAX_SLOT_SUBSCRIBE) —— 全月份档当前物理不可行。
-    档位(自动判定, 2026-10-14 加混合档):
-      A) 月份合约档: 候选品种的活跃月份总数 <= cap 时全上(模板品种少时自然生效);
-      B) 混合档(当前): 主连池 + 子合约(模板品种近月, 只订关键周期省对象) ——
-         用户看盘看的是子合约(jd2610 之类), 纯主连会对不上他看到的K线;
-      C) 主连档: 前两者都装不下时的兜底。
+    🔴 [2026-10-19 派生制重构, 用户裁定"全市场去取, 按模板返回对应值"]
+      旧实现把"代码侧固定顺序截断"当成了取数范围(前 60 只主连), 结果尾部交易所
+      (GFEX 多晶硅/工业硅/碳酸锂、CFFEX 股指国债)整族饿死 —— ps2611 11:15 金叉漏报
+      的根因就在这里(见 tmp/probe_ps_main_signal.py 全链实锤)。
+      派生制后每只主连只占 1~2 个对象(15m/30m/60m 全部由 5m 派生, 周/月/季 由 day 派生),
+      87 只 x 2 = 174 个对象, 相对旧的"60 只 x 7 = 420 打满"覆盖扩大 45%,
+      **因此不再需要为了预算而砍标的**。
+
+    取数范围口径(按优先级):
+      1) 模板勾选了品种 -> 只取这些品种的主连(用户需求: 按模板返回对应值);
+      2) 模板没勾/读不到 -> 全市场主连(用户需求: 监控所有的期货);
+      3) 品种少到"全部活跃月份合约"也装得下 -> 用月份合约(看盘更贴近具体月份);
+      4) 仍超预算 -> 交易所轮转截断(保证尾部交易所不被整族饿死), 并在日志/state 里报出砍了多少。
     """
     try:
         mc = [s for s, _n, _e, _c in _get_main_contracts()]
@@ -4290,19 +4459,37 @@ def _monitor_symbols():
     except Exception as e:
         print(f"[监控池] 读模板品种失败(退回全市场): {str(e)[:120]}")
 
+    pers = _periods_for_symbol("KQ.m@X")
+    objs_each = _objs_for_periods(pers)
     if AUTO_MAX_SYMBOLS and AUTO_MAX_SYMBOLS > 0:
         cap = AUTO_MAX_SYMBOLS
     else:
-        cap = max(1, AUTO_BUDGET_OBJS // max(1, AUTO_OBJS_PER_SYMBOL))
+        cap = max(1, AUTO_BUDGET_OBJS // max(1, objs_each))
+    budget = AUTO_BUDGET_OBJS
 
-    # ---- 自动档: 算候选品种的活跃月份合约总数, 装得下就全上(t_futures_expiry, 有缓存) ----
+    # ---- 1) 按模板勾选品种过滤主连(全取, 不再按固定顺序截断) ----
     if prods:
-        cand, src0 = prods, "模板并集"
+        want = {str(x).strip().upper() for x in prods if x}
+        want_pc = {w.split(".", 1)[-1] for w in want}     # 只按品种代码匹配(模板存 "SHFE.au" 形式)
+        cand_main = []
+        for s in mc:
+            code = str(s).split("@", 1)[-1]               # 例: GFEX.ps
+            if not code or "." not in code:
+                continue
+            ex, pc = code.split(".", 1)
+            if code.upper() in want or pc.upper() in want_pc:
+                cand_main.append(s)
+        cand, src0 = cand_main, "模板并集"
+        if not cand_main:
+            print(f"[监控池] 模板勾了 {len(want)} 个品种但主连一个都没匹配上, 退回全市场主连")
+            cand, src0 = list(mc), "全市场"
     else:
-        cand, src0 = sorted({s.split("@", 1)[-1] for s in mc if "@" in s}), "全市场"
+        cand, src0 = list(mc), "全市场"
+
+    # ---- 2) 月份合约档: 候选品种的活跃月份总数装得下就全上(模板品种少时自然生效) ----
     month_syms = []
     for code in cand:
-        ex, _, pc = code.partition(".")
+        ex, _, pc = str(code).split("@", 1)[-1].partition(".")
         if not ex or not pc:
             continue
         try:
@@ -4311,58 +4498,44 @@ def _monitor_symbols():
         except Exception:
             pass
     month_syms = sorted(set(month_syms))
-    # ---- 档位选择: 全月份档 -> 混合档(主连+子合约) -> 纯主连档 ----
-    mode, syms, src = "main", mc, src0 + "主连"
-    subs = []
+
+    mode, syms, src, subs = "main", list(cand), src0 + "主连", []
     if month_syms and len(month_syms) <= cap:
-        # A) 模板品种少 -> 全部月份合约都纳, 不必混
         syms, src, mode = month_syms, "%s全部月份合约(%d)" % (src0, len(month_syms)), "all-contracts"
-        print(f"[监控池] 月份合约档: {src} (cap={cap})")
+        print(f"[监控池] 月份合约档: {src} (cap={cap}, 每只 {objs_each} 对象)")
     else:
-        # B) 混合档: 主连打底 + 模板品种的近月子合约(周期跟着设置走)
-        #    [2026-10-15] 周期不再硬编码: 主连周期 = 子合约周期 = 模板勾选并集(_periods_for_symbol),
-        #    对象数按【实际周期数】精确核算(此前主连固定按 7 个算, 与实际 9 个不符, 会低估占用)。
-        main_pers = _periods_for_symbol("KQ.m@X")
-        n_main = max(1, len(main_pers))
-        n_per_sub = max(1, len(_sub_periods()))
-        # 每个标的的月线/季线 cost=0(与日线共用对象) -> 直接求和, 不能用 max(1, cost)
-        #   (此前 max(1,cost) 把 cost=0 抬成 1, 每只多算 month+quarter 两个对象,
-        #    实测 9 周期应为 7 个对象却算成 9 个 -> 混合池 468/420 超预算)。
-        def _objs_for(pers):
-            return sum(max(0, _AUTO_COST_BY_PERIOD.get(p, 1)) for p in pers) or 1
-        main_objs_each = _objs_for(main_pers)
-        sub_objs_each = _objs_for(_sub_periods())
-        budget = AUTO_BUDGET_OBJS
-        main_n = min(cap, max(MAIN_KEEP_MIN, budget // (2 * main_objs_each)))
-        # 子合约可用额度 = 总预算 - 主连占用, 再按"每只 sub_objs_each 对象"折算只数
-        left_objs = max(0, budget - main_n * main_objs_each)
-        subs = _sub_contract_symbols(cand, left_objs, per_objs=sub_objs_each)
+        # ---- 3) 混合档(仅当模板品种存在且子合约开关打开; 2026-10-19 用户裁定关掉了) ----
+        subs = _sub_contract_symbols(
+            [str(c).split("@", 1)[-1] for c in cand],
+            max(0, budget - len(cand) * objs_each), per_objs=objs_each)
         if subs:
             mode = "mixed"
-            # 🔴 预算硬约束(2026-10-14 / 2026-10-15): 混合后总对象数
-            #   = 主连×main_objs_each + 子合约×sub_objs_each, **必须 <= AUTO_BUDGET_OBJS**,
-            #   否则会话被顶到静默阈值(全线无行情)。超标时先减子合约(到保底), 再减主连(到保底)。
-            while subs and (main_n * main_objs_each + len(subs) * sub_objs_each) > budget:
+            while subs and ((len(cand) + len(subs)) * objs_each) > budget:
                 if len(subs) > SUB_KEEP_MIN:
-                    subs = subs[:-1]          # 先减子合约
-                elif main_n > MAIN_KEEP_MIN:
-                    main_n -= 1                # 再减主连
+                    subs = subs[:-1]
+                elif len(cand) > MAIN_KEEP_MIN:
+                    cand = cand[:-1]
                 else:
                     break
-            syms = list(mc[:main_n]) + list(subs)
-            src = "%s主连%d+子合约%d" % (src0, main_n, len(subs))
-            total_objs = main_n * main_objs_each + len(subs) * sub_objs_each
-            print("[监控池] 混合档: %s (子合约周期%s, 对象 %d/%d)" % (
-                src, "/".join(_sub_periods()), total_objs, budget))
-            print("[监控池] 子合约样例: %s" % (", ".join(subs[:6]) + (" ..." if len(subs) > 6 else "")))
+            syms = list(cand) + list(subs)
+            src = "%s主连%d+子合约%d" % (src0, len(cand), len(subs))
+            print("[监控池] 混合档: %s (对象 %d/%d)" % (
+                src, (len(cand) + len(subs)) * objs_each, budget))
         else:
-            print(f"[监控池] 主连档: 月份合约 {len(month_syms)} 只 > cap={cap}, "
-                  f"且子合约预算不足/无模板, 回退纯主连")
+            # 纯主连档: 只有真的超预算才截断, 且按交易所轮转(不再按固定顺序)
+            if len(cand) > cap:
+                cut = len(cand) - cap
+                cand = _interleave_by_exchange(cand)[:cap]
+                print(f"[监控池] 主连档: {src0} {len(cand)} 只 > cap={cap}, "
+                      f"按交易所轮转保留 {cap} 只(砍 {cut} 只), 每只 {objs_each} 对象")
+            else:
+                print(f"[监控池] 主连档: {src0} {len(cand)} 只全部纳入 "
+                      f"(cap={cap}, 对象 {len(cand) * objs_each}/{budget})")
 
     if mode != "mixed":
         cut = max(0, len(syms) - cap)
         if cut:
-            syms = syms[:cap]
+            syms = _interleave_by_exchange(syms)[:cap]
     else:
         cut = 0
     with _AUTO_LOCK:
@@ -4505,7 +4678,8 @@ def auto_monitor_state():
     slot = _get_slot()
     st["budget"] = _kline_objs(slot) if slot is not None else 0
     st["budget_cap"] = KLINE_BUDGET
-    st["objs_per_symbol"] = AUTO_OBJS_PER_SYMBOL
+    st["objs_per_symbol"] = _objs_for_periods(
+        list(_allow) if _allow else list(AUTO_PERIODS))
     # 2026-09-24 用户需求: 系统里一个未到期的天勤账号都没有 -> 不给看监控数据
     # (槽也没有且库中无有效账号; slot 非 None 时短路不查库)
     st["no_valid_account"] = bool(slot is None and not _any_valid_account_cached())
@@ -4611,8 +4785,10 @@ def _auto_tick():
     #   实锤根因: AUTO_STAGGER 每拍只起 todo[:1], 而原顺序 = monitor_periods() 返回序
     #   = 模板 JSON 里勾选顺序 -> month/quarter 常排第 7/8 位, 日内基本轮不到。
     #   实测库里 month/quarter 各仅 236 条(5m=12万/ week=8.9万), 相差 500 倍量级。
-    #   排序依据: 周/月/季复用同一个日线对象(_AUTO_COST_BY_PERIOD=0, 零额外订阅),
-    #   属最便宜的一档, 应最先起; 分钟线最贵(每周期每标的 1 个对象), 排最后渐进建立。
+    #   排序依据(2026-10-19 派生制更新): 派生周期(15m/30m/60m/周/月/季)零额外对象,
+    #   但它们依赖源对象(5m / day)已建立 —— 若先起派生周期, 它会在第一拍自建源对象,
+    #   效果等价; 仍把【源周期】排前面, 让源对象先就位, 派生线程随后零成本搭车。
+    #   1m 无法从 5m 派生(比 5m 更细), 是唯一独立对象, 且用户最不常用 -> 排最后。
     #   只重排顺序, 不增删任何周期 -> 模板勾选口径与已起周期完全不受影响。
     todo = [p for p in _auto_period_priority(_periods_cfg) if p not in running]
     if not todo:
@@ -4696,9 +4872,11 @@ def _auto_tick():
     with _AUTO_LOCK:
         _AUTO_STATE["budget"] = used
         _AUTO_STATE["budget_cap"] = KLINE_BUDGET
-    # 预算守卫: 本轮启动会新建的对象数(周/月/季 复用日线对象 -> 0)。超预算就不新增,
-    # 但已起的周期继续跑 —— 优雅降级, 绝不把会话顶到"静默"阈值。
-    cost = len(_cur_syms) * _AUTO_COST_BY_PERIOD.get(want[0], 1)
+    # 预算守卫: 本轮启动【真正会新建】的对象数。派生制下不能直接用
+    #   len(syms) * _AUTO_COST_BY_PERIOD[want[0]] —— 因为"派生周期线程自己会去取源周期"
+    #   (模板只勾 15m 不勾 5m 时, 15m 线程仍会建 5m 对象), 而 cost 表里 15m=0 会漏计,
+    #   多周期同源也要去重(15m+30m+60m 只建 1 个 5m 对象)。故按"新增的源周期集合"核算。
+    cost = _new_objs_cost(running, want, len(_cur_syms))
     if KLINE_BUDGET and used + cost > KLINE_BUDGET:
         with _AUTO_LOCK:
             _AUTO_STATE["last_action"] = ("会话 K 线对象 %d + 本轮 %d 超预算 %d，暂停新增周期"

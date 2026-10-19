@@ -14,11 +14,13 @@
 
 存储: t_kline_setting (k/v, 期货监控线独占, 不与股票线共用)。
 
-派生周期(周/月/季)换算(用户 2026-10-13 拍板双向换算提示):
-    派生周期由日线本地重采样, 故"日线计算根数"决定派生周期的实际可用根数:
-        日线 500 根 -> 周 ~100 / 月 ~23 / 季 ~10
-    月线要过 45 根门槛, 日线需 >= 945 根(~3.8 年)。
-    填月 -> 提示日线需 >= 945; 填日线 -> 提示月线实际可得根数。
+派生周期换算(2026-10-19 派生制, 用户拍板双向换算提示):
+    15m/30m/60m 由【5m】本地重采样(每根目标柱最多含 3/6/12 根源柱),
+    周/月/季由【日线】重采样(5/21/63)。故"源周期的实际可用根数"决定派生周期的可用根数:
+        5m 3600 根 -> 15m 1200 / 30m 600 / 60m 300
+        日线 2000 根 -> 周 400 / 月 95 / 季 31
+    月/季要过 45 根门槛, 需日线 >= 945 / 2835 根(季在 2000 根上限下天然不够, 属预期)。
+    填派生周期 -> 提示源周期需要多少根; 填源周期 -> 提示派生周期实际可得根数。
 """
 import json
 import threading
@@ -27,8 +29,10 @@ from services import futures_db
 
 # ---------------------------------------------------------------- 常量
 PERIODS = ("1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter")
-ATOMIC_PERIODS = ("1m", "5m", "15m", "30m", "60m", "day")
-DERIVED_PERIODS = ("week", "month", "quarter")
+# 原子周期 = 需要向天勤真实订阅的周期(2026-10-19 派生制: 只剩 1m/5m/day)
+ATOMIC_PERIODS = ("1m", "5m", "day")
+# 派生周期 = 由原子周期本地重采样而来(分钟线 15m/30m/60m 由 5m; 周/月/季 由 day)
+DERIVED_PERIODS = ("15m", "30m", "60m", "week", "month", "quarter")
 
 PERIOD_LABEL = {
     "1m": "1分钟", "5m": "5分钟", "15m": "15分钟", "30m": "30分钟",
@@ -49,8 +53,13 @@ DEFAULT_CALC_BARS = {
 }
 DEFAULT_TAKE_BARS = {p: 3 for p in PERIODS}
 
-# 派生周期换算系数: N 根派生周期约需多少根日线
-_DERIVED_DAY_FACTOR = {"week": 5, "month": 21, "quarter": 63}
+# 派生周期换算系数: N 根派生周期约需多少根源周期(上界, 每根目标柱最多含 factor 根源柱)
+#🔴 2026-10-19 派生制扩展到分钟线: 15m/30m/60m 由 5m 派生(实测与天勤直取逐根一致,
+#   含跨休市合并桶), 故分钟线也要按源深度钳制 —— 60m 设 800 根需要 5m 有 9600 根。
+_DERIVED_MIN_FACTOR = {"15m": 3, "30m": 6, "60m": 12}      # 源 = 5m
+_DERIVED_DAY_FACTOR = {"week": 5, "month": 21, "quarter": 63}   # 源 = day
+# 源周期 -> 固定取数根数(与 scan_store.SRC_FETCH_COUNT 保持一致; 这里只用于算"最多能派生多少根")
+_SRC_DEPTH = {"1m": 600, "5m": 3600, "day": 2000}
 
 _CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS t_kline_setting (
@@ -140,17 +149,32 @@ def get_take_bars(period):
     return int(_load()["take_bars"].get(period) or DEFAULT_TAKE_BARS.get(period, 3))
 
 
-def get_effective_calc_bars(period):
-    """该周期实际可用的计算根数 —— 受日线深度钳制(派生周期场景)。
+def _derive_factor(period):
+    """该派生周期的换算系数(根源柱数/根目标柱), 非派生周期返回 None。"""
+    return _DERIVED_MIN_FACTOR.get(period) or _DERIVED_DAY_FACTOR.get(period)
 
-    派生周期由日线重采样得到, 所以周/月/季的真实可用根数 = 日线深度 / 换算系数,
-    小于用户填的值时以真实值为准(并由校验层标黄提示)。
+
+def _source_of(period):
+    """派生周期的源原子周期; 原子周期返回自身。"""
+    return "5m" if period in _DERIVED_MIN_FACTOR else ("day" if period in _DERIVED_DAY_FACTOR else period)
+
+
+def get_effective_calc_bars(period):
+    """该周期实际可用的计算根数 —— 受【源周期仓库深度】钳制(派生周期场景)。
+
+    派生周期由源周期本地重采样得到, 所以 60m 的真实可用根数 = 5m 深度 / 12,
+    周/月/季 = day 深度 / (5|21|63)。小于用户填的值时以真实值为准(设置面板标黄提示)。
+
+    🔴 口径纪律(2026-10-19 修正, 别退回旧写法):
+       上界用的是【源周期的仓库深度 _SRC_DEPTH】, **不是**源周期自己那个"计算根数"设置 ——
+       两者是不同的东西: "5m 算指标用 300 根"是判定窗口, 而仓库里躺着 3600 根 5m 够派生。
+       早期误用 get_effective_calc_bars(src) 二次压制, 导致 60m = 300/12 = 25 根 < 45 门槛,
+       60m 周期会完全不出信号(功能倒退)。修正后 60m = 3600/12 = 300 根, 正常出信号。
     """
     n = get_calc_bars(period)
-    if period in _DERIVED_DAY_FACTOR and period not in ATOMIC_PERIODS:
-        day_n = get_effective_calc_bars("day")
-        capped = day_n // _DERIVED_DAY_FACTOR[period]
-        n = min(n, capped)
+    factor = _derive_factor(period)
+    if factor and period not in ATOMIC_PERIODS:
+        n = min(n, _SRC_DEPTH.get(_source_of(period), n) // factor)
     return max(0, n)
 
 
@@ -210,20 +234,26 @@ def validate_take_bars(period, n, calc_bars=None):
     }
 
 
-def _derived_preview(period, day_calc=None):
+def _derived_preview(period, calc_cache=None):
     """派生周期换算预览: 该周期实际能得到多少根。"""
-    if period not in _DERIVED_DAY_FACTOR:
+    factor = _derive_factor(period)
+    if not factor:
         return None
-    day_n = day_calc if day_calc is not None else get_effective_calc_bars("day")
-    avail = day_n // _DERIVED_DAY_FACTOR[period]
+    src = _source_of(period)
+    # 显示的源根数 = 该源周期的仓库深度(与get_effective_calc_bars 的钳制口径一致),
+    # 不能用源周期自己的 calc_bars —— 否则 5m 设 300 会显示成"60m 约 25 根", 与实际不符。
+    src_n = _SRC_DEPTH.get(src, 0)
+    avail = src_n // factor
     need = MIN_CALC_BARS
     return {
-        "factor": _DERIVED_DAY_FACTOR[period],
-        "day_bars": day_n,
+        "factor": factor,
+        "source": src,
+        "source_label": PERIOD_LABEL.get(src, src),
+        "source_bars": src_n,
         "available": avail,
         "need": need,
         "enough": avail >= need,
-        "hint": (f"日线 {day_n} 根 → {PERIOD_LABEL[period]} 约 {avail} 根"
+        "hint": (f"{PERIOD_LABEL.get(src, src)}源 {src_n} 根 → {PERIOD_LABEL[period]} 约 {avail} 根"
                  + ("" if avail >= need else f", 少于门槛 {need} 根, 该周期不出信号")),
     }
 
@@ -232,7 +262,6 @@ def describe():
     """全量设置 + 校验 + 换算预览(前端设置面板直接渲染这份数据)。"""
     cfg = _load(force=True)
     items = []
-    day_calc = cfg["calc_bars"].get("day", DEFAULT_CALC_BARS["day"])
     for p in PERIODS:
         cb = int(cfg["calc_bars"].get(p) or DEFAULT_CALC_BARS[p])
         tb = int(cfg["take_bars"].get(p) or DEFAULT_TAKE_BARS[p])
@@ -240,13 +269,14 @@ def describe():
         item = {
             "period": p,
             "label": PERIOD_LABEL[p],
-            "derived": p in _DERIVED_DAY_FACTOR,
+            "derived": bool(_derive_factor(p)),
+            "source": _source_of(p),
             "calc_bars": cb,
             "take_bars": tb,
             "eff_calc_bars": eff,
             "calc_check": validate_calc_bars(p, cb),
             "take_check": validate_take_bars(p, tb, cb),
-            "preview": _derived_preview(p, day_calc),
+            "preview": _derived_preview(p, cfg),
         }
         items.append(item)
     return {
@@ -258,15 +288,17 @@ def describe():
                     "可能产生假信号(数字标黄, 仍可保存)。",
             "take": "取值根数: 算完之后, 最近 N 根内出现状态就记录该信号。值越大越容易记录到"
                     "稍早的交叉, 但也可能收录已过去的信号。",
-            "derived": "周/月/季由日线重采样而来, 实际可用根数受日线深度限制(周=日线/5, 月=日线/21, "
-                       "季=日线/63); 月线需日线>=945 根才够 45 根门槛。",
+            "derived": "15m/30m/60m 由 5m 派生(60m=5m的12倍, 30m=6倍, 15m=3倍), "
+                       "周/月/季由日线派生(周=日线/5, 月=日线/21, 季=日线/63); "
+                       "实际可用根数受【源周期】深度限制。",
         },
     }
 
 
 def _effective_with(cfg, period):
     n = int(cfg["calc_bars"].get(period) or DEFAULT_CALC_BARS[period])
-    if period in _DERIVED_DAY_FACTOR and period not in ATOMIC_PERIODS:
-        day_n = int(cfg["calc_bars"].get("day") or DEFAULT_CALC_BARS["day"])
-        n = min(n, day_n // _DERIVED_DAY_FACTOR[period])
+    factor = _derive_factor(period)
+    if factor and period not in ATOMIC_PERIODS:
+        # 上界取【源周期仓库深度】, 不被源周期自己的 calc_bars 二次压制(同 get_effective_calc_bars)
+        n = min(n, _SRC_DEPTH.get(_source_of(period), n) // factor)
     return max(0, n)
