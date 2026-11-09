@@ -220,13 +220,18 @@ def _parse_qt(text, code):
     return last, prev
 
 
-def fetch_quote(symbol):
+def fetch_quote(symbol, blocking=True):
     """返回 (last, prev_close) 实时报价; 失败/无值返回 (None, None)。
 
     2026-10-08 提速改版: TTL 收紧到 0.5s / MAX_STALE 0.6s(见常量定义)。
       前端实时价已改为 1s 轮询(stock_kline.js skTickDetail); 若 TTL>=轮询间隔, 每次轮询都命中
       2s 前的旧缓存、永远不刷新 —— 故 TTL 必须 < 1s。腾讯 qt 接口实测网络仅 ~10ms, 同步取最新
       快照无阻塞风险, 不必再走"旧值窗口"策略。本函数仅作为天勤主源失败时的兜底源。
+    2026-10-23 新增 blocking 参数(默认 True, 保持 stock_kline 既有行为逐字不变):
+      blocking=True  原口径: 新鲜(<TTL)返缓存; 软过期(<MAX_STALE)返旧值+后台刷新; 硬过期/无缓存同步取最新。
+      blocking=False 非阻塞(技术分析 _live_price 用): 任意 age 先返缓存+后台刷新; 无缓存则后台拉取、
+                      本拍返空(下一拍即有)。绝不阻塞请求 —— 因 _get 每次新建 TCP+TLS(~0.3-0.6s),
+                      会让缓存命中的请求也达不到毫秒级。
     """
     code = to_tx_code(symbol)
     if not code:
@@ -237,9 +242,18 @@ def fetch_quote(symbol):
         age = time.time() - hit[0]
         if age < _QT_TTL:
             return hit[1]
+        if not blocking:
+            _qt_refresh_bg(code)
+            return hit[1]              # 非阻塞: 立即返旧值, 后台刷新
         if age < _QT_MAX_STALE:
             _qt_refresh_bg(code)
-            return hit[1]
+            return hit[1]              # blocking 软过期: 返旧值+后台刷新
+        # blocking 硬过期: fall through 同步取最新(不触发 bg, 避免与同步重复)
+    elif not blocking:
+        # 非阻塞且无缓存: 后台拉取, 本拍返空(下一拍 500ms 后即有值)
+        _qt_refresh_bg(code)
+        return None, None
+    # 到这里 = blocking 且(硬过期 或 无缓存): 同步取最新
     try:
         raw = _get(_QT_URL + code)
     except Exception:
@@ -387,7 +401,12 @@ def prefetch(symbol, period_counts):
     """并发把【完全没有值】的周期拉进缓存(冷启动/进程刚起时用)。
 
     period_counts: {period_key: count} —— 6 个周期串行 700ms+, 并发后 ~150ms。
-    已有值(哪怕已过期但在 _MAX_STALE 内)的周期不在这里阻塞拉取, 由 fetch_df 后台刷新。
+    2026-10-23 毫秒级整改: 原实现把"有值但超过 _MAX_STALE(30s)"的周期也当缺值【同步重拉】,
+    实测用户时隔 30s+ 再点开某 tx 标的, 首请求白等 ~1s(_cost_ms≈1000ms, 6 周期 K 线
+    并发重拉), 达不到用户要求的毫秒级。现改为:
+      - 完全无值(真冷启动)  -> 仍同步并发拉齐(~150ms), 保住预加载与冷路径的后端计算速度;
+      - 有旧值但 >= _MAX_STALE -> 仅 _refresh_bg 后台刷新, 请求路径零 HTTP 阻塞
+        (compute_period 只在后台 techbg 线程跑, 它若仍需新数据由 fetch_df 自行阻塞在后台)。
     """
     code = to_tx_code(symbol)
     if not code:
@@ -401,7 +420,10 @@ def prefetch(symbol, period_counts):
         n = _norm(tag, cnt)
         with _LOCK:
             hit = _CACHE.get((code, tag, n))
-        if hit is not None and (now - hit[0]) < _MAX_STALE:
+        if hit is not None:
+            if (now - hit[0]) < _MAX_STALE:
+                continue
+            _refresh_bg(code, tag, n)      # 有旧值: 后台刷新, 绝不阻塞请求
             continue
         misses.append((tag, n))
     if not misses:

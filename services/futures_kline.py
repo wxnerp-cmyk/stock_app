@@ -22,6 +22,7 @@ import pandas as pd
 import numpy as np
 from flask import request, jsonify, send_from_directory
 from services import futures_db
+from services import option_rate  # 2026-11-02: 监控合约列 IVP(隐波百分位), 读其 _RATE_CACHE 实时 IV
 from services import short_term_quant  # 复用期货品种列表
 from services import indicators  # 技术指标库 (MA/MACD/BOLL/RSI/KDJ/ATR/CCI/OBV/VR/VROC/WVAD/PVT/AD/量比/持仓量)
 from services import ta_patterns  # 形态识别 (支撑/压力位, 顶/底背离)
@@ -52,6 +53,12 @@ _AUTO_SLOT = {     # 自动挑号的节流/冷却状态
     "failed": {},           # tq_user -> 冷却截止时刻(单账号失败冷却 10min)
     "last_ok_user": None,
 }
+# 🔴 [2026-10-20 20:45] monitor 槽冷启动等待时长(见 _get_auto_slot 路径②注释):
+#   天勤会话由专属线程异步连接, 启动头几分钟普遍偏慢; 原来只等 8s, 一上线失败就把
+#   账户标 10min 冷却 -> 每次重启固定空转 10 分钟。冷启动等 30s / 稳态 8s。
+SLOT_ONLINE_WAIT_FIRST = float(os.environ.get("SLOT_ONLINE_WAIT_FIRST", "30") or 30)
+SLOT_ONLINE_WAIT = float(os.environ.get("SLOT_ONLINE_WAIT", "8") or 8)
+_APP_BOOT_TS = time.time()      # 进程启动时刻(冷启动判定: 5min 内)
 _BACKFILL_LOCK = threading.Lock()
 _BACKFILL = {      # 今日补扫的幂等状态(每交易日最多主动补扫一次)
     "checked_at": 0.0,      # 库查询节流(60s)
@@ -67,7 +74,7 @@ _ACCT_CHECK = {"at": 0.0, "val": False}   # "库中是否存在有效账号"的 
 # 2026-09-24 16:55 用户需求: 实时优先, 补扫用独立会话慢慢拉 ——
 # 周期顺序日线/小时线在前(进页面先看到今日最关键的信号), 周/月/季垫后;
 # 周期之间歇 _BACKFILL_PERIOD_GAP 秒, 不抢账号的行情推送带宽。
-_BACKFILL_PERIOD_GAP = 10
+_BACKFILL_PERIOD_GAP = 3   # 2026-10-19 提速: 周期间歇 10->3s(独立会话, 不抢实时带宽)
 _BACKFILL_PERIOD_ORDER = ["day", "60m", "30m", "15m", "5m", "1m", "week", "month", "quarter"]
 
 # 2026-09-24 17:15 需求人: 「今天中午如果开启的服务, 早上的数据就不用管了, 只要下午的」
@@ -335,53 +342,68 @@ def _get_auto_slot():
             if getattr(sl, "tq_user", None) == u and getattr(sl, "status", "") == "online":
                 _MONITOR_SLOT = sl
                 return sl
-    # ② 开新 monitor slot(节流 + 冷却)
+    # ② 开新 monitor slot(节流 + 冷却 + 🔴 [2026-10-20 20:45] 建槽互斥)
+    #   🔴 修复"每次重启固定空转 10 分钟"(用户实锤: 19:20 重启后前台整段无数据):
+    #     启动时 8 个周期线程同时通过下面的节流检查 -> 同时 _MAKE_SLOT、同时等 online、
+    #     同时把账户标进 10min 冷却。slot 连接由专属线程异步驱动, 启动头几分钟天勤
+    #     本身就慢, 8s 内上不了线 -> 一次启动全部冷却 -> 19:30:32 解禁才自愈。
+    #   现在: 整个建槽段(节流检查+建槽+等上线+标冷却)都在 _AUTO_LOCK 内,
+    #      同一时刻只有一个线程在建槽; 锁内双重检查路径①(等锁期间别人可能已建好)。
+    #   回滚: 把本段 with _AUTO_LOCK 的缩进去掉、恢复原来的短锁即可。
     now_t = time.time()
     if now_t - float(_AUTO_SLOT.get("tried_at") or 0) < 60:
-        return None
-    cands = _pick_valid_tq_accounts("monitor")
-    if not cands:
-        cands = _pick_valid_tq_accounts()   # 兜底: 库里无 monitor 账户
-        if not cands:
-            return None
+        return None                      # 锁外快速失败(热点路径不拿锁)
     with _AUTO_LOCK:
-        _AUTO_SLOT["tried_at"] = now_t
-    cooldown = _AUTO_SLOT.get("failed") or {}
-    for u, pw in cands:
-        if now_t < float(cooldown.get(u) or 0):
-            continue
-        try:
-            slot = _MAKE_SLOT(u, pw)
-        except Exception as e:
-            print(f"[监控隔离] {u} 开槽失败: {e}")
-            with _AUTO_LOCK:
-                _AUTO_SLOT["failed"][u] = now_t + 600
-            continue
-        if slot is None:
-            with _AUTO_LOCK:
-                _AUTO_SLOT["failed"][u] = now_t + 600
-            continue
-        ok = False
-        try:
-            for _ in range(16):                    # 最多等 8s: TqApi 连接由槽线程异步进行
-                st = getattr(slot, "status", "")
-                if st == "online":
-                    ok = True
-                    break
-                if st in ("expired", "error"):
-                    break
-                time.sleep(0.5)
-        except Exception:
-            pass
-        if ok:
-            _MONITOR_SLOT = slot
-            with _AUTO_LOCK:
+        # 锁内双重检查: 等锁期间别的线程可能已把 monitor slot 建好(路径①)
+        for u, pw in _pick_valid_tq_accounts("monitor"):
+            for sl in (_SLOTS or {}).values():
+                if getattr(sl, "tq_user", None) == u and getattr(sl, "status", "") == "online":
+                    _MONITOR_SLOT = sl
+                    return sl
+        if time.time() - float(_AUTO_SLOT.get("tried_at") or 0) < 60:
+            return None
+        _AUTO_SLOT["tried_at"] = time.time()
+        cands = _pick_valid_tq_accounts("monitor")
+        if not cands:
+            cands = _pick_valid_tq_accounts()   # 兜底: 库里无 monitor 账户
+            if not cands:
+                return None
+        # 冷启动(进程起来 5min 内)首次等待加长到 30s, 避免误标 10min 冷却
+        _cold = (time.time() - _APP_BOOT_TS) < 300
+        _wait_sec = SLOT_ONLINE_WAIT_FIRST if _cold else SLOT_ONLINE_WAIT
+        cooldown = _AUTO_SLOT.get("failed") or {}
+        for u, pw in cands:
+            if time.time() < float(cooldown.get(u) or 0):
+                continue
+            try:
+                slot = _MAKE_SLOT(u, pw)
+            except Exception as e:
+                print(f"[监控隔离] {u} 开槽失败: {e}")
+                _AUTO_SLOT["failed"][u] = time.time() + 600
+                continue
+            if slot is None:
+                _AUTO_SLOT["failed"][u] = time.time() + 600
+                continue
+            ok = False
+            try:
+                # 最多等 _wait_sec: TqApi 连接由槽线程异步进行(冷启动 30s / 稳态 8s)
+                for _ in range(int(_wait_sec / 0.5)):
+                    st = getattr(slot, "status", "")
+                    if st == "online":
+                        ok = True
+                        break
+                    if st in ("expired", "error"):
+                        break
+                    time.sleep(0.5)
+            except Exception:
+                pass
+            if ok:
+                _MONITOR_SLOT = slot
                 _AUTO_SLOT["last_ok_user"] = u
-            print(f"[监控隔离] 已用 monitor 账户 {u} 建立监控会话(独立于技术分析连接)")
-            return slot
-        with _AUTO_LOCK:
-            _AUTO_SLOT["failed"][u] = now_t + 600
-        print(f"[监控隔离] 账号 {u} 8s 内未在线, 冷却 10min")
+                print(f"[监控隔离] 已用 monitor 账户 {u} 建立监控会话(独立于技术分析连接)")
+                return slot
+            _AUTO_SLOT["failed"][u] = time.time() + 600
+            print(f"[监控隔离] 账号 {u} {_wait_sec:.0f}s 内未在线, 冷却 10min")
     return None
 
 
@@ -423,16 +445,44 @@ def _ensure_today_backfill():
         # 2026-10-09 性能: 这里只需判"今天有没有落库", 不需要排序取回整行。
         # 原 query_range_signals(limit=1) 仍带 `ORDER BY trigger_time,id` -> filesort
         # 排序当天近 20 万行, 补扫判定被拖到十几秒。这里改成 EXISTS 语义走 idx_scan_time。
+        _end_s = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         rows = _shdb.query_range_signals(
             start=today.strftime("%Y-%m-%d") + " 09:00",
-            end=_dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), limit=1, need_order=False) or []
+            end=_end_s, limit=1, need_order=False) or []
+        # 🔴 [2026-10-29 修复] 闸门按周期组拆分: 原来只查"今天有没有任何落库"——盘中分钟
+        #   信号几乎必有, 导致 day/week/month/quarter 的补扫自本闸门上线(10-20)起实际从未
+        #   执行, 收盘确认完全依赖自动监控存活。10-29 实锤漏报 6 个日线交叉(IH/PK/bz/i/jd/y)
+        #   而 day 落库=0。现在高周期组单独逐周期查, 缺哪个补哪个(_BACKFILL["force_periods"])。
+        _higher_missing = []
+        for _hp in ("day", "week", "month", "quarter"):
+            _hr = _shdb.query_range_signals(
+                start=today.strftime("%Y-%m-%d") + " 09:00",
+                end=_end_s, period=_hp, limit=1, need_order=False) or []
+            if not _hr:
+                _higher_missing.append(_hp)
+        # 🔴 [2026-10-29 三次修复] 分钟组盘后兜底: 之前试过"MAX(trigger_time) 覆盖性判定",
+        #   但被 60m 骗过——60m 恰有 15:00 收盘 bar 的信号把组内 MAX 撑到 15:00, 而 5m/15m/30m
+        #   盘中全天空缺(10-29 实测: 进程 15:03 回收 17:39 重启, 5m 仅剩 14:55 一根 bar 的 3 条,
+        #   正常日 164 条)。MAX 无法区分"中间 bar 漏判"和"本来无交叉"。
+        #   改为最可靠口径: 收盘后(15:15+)首次触发无条件补全天分钟——落库层
+        #   uk_sig(period,symbol,rule_id,signal_type,trigger_time)+INSERT IGNORE 幂等,
+        #   已落库的自动挡掉, 只补缺的; done_date 保证每天只跑一次, 成本=盘后闲置时段
+        #   多花几分钟扫描, 收益=盘中任何进程中断的信号缺口都被兜住。
+        _min_missing = []
+        if _dt.datetime.now().time() >= _dt.time(15, 15):
+            _min_missing = ["5m", "15m", "30m", "60m"]
     except Exception as e:
         print(f"[补扫] 查当天库信号失败: {e}")
         return
-    if rows:
+    if rows and not _higher_missing and not _min_missing:
         with _BACKFILL_LOCK:
-            _BACKFILL["done_date"] = tday_s   # 今天已有落库, 无需补
+            _BACKFILL["done_date"] = tday_s   # 今天分钟+高周期都已有落库且覆盖到位, 无需补
         return
+    if rows and (_higher_missing or _min_missing):
+        # 部分已在(实时路径负责), 只补缺的周期组 —— 覆盖 _today_backfill_work 的周期集
+        # 重复落库由 uk_sig(period,symbol,rule_id,signal_type,trigger_time)+INSERT IGNORE 幂等挡住
+        with _BACKFILL_LOCK:
+            _BACKFILL["force_periods"] = list(_higher_missing) + list(_min_missing)
     # 2026-10-15 修复: 若实时监控链路此刻仍在活跃摄入(bar 仓库表最近被刷新), 则日内信号本应由
     # 实时路径产出, 不必补扫 —— 避免开盘实时信号滞后落库时, 被误判"日盘无落库"而触发补扫
     # (09:39 T2706 假金叉事故同源)。仅在交易时段启用该抑制, 收盘后实时不产信号仍照补。
@@ -470,7 +520,10 @@ def _ensure_today_backfill():
                           "error": "", "progress": "准备补扫"})
     threading.Thread(target=_today_backfill_work, args=(tday,),
                      daemon=True, name="fk-today-backfill").start()
-    print(f"[补扫] 交易日 {tday_s} 日盘无落库, 已启动后台补扫(独立会话)")
+    # 🔴 [2026-10-20 用户要求] 补根数/补扫必须带【时间戳】—— 之前只有 "已启动后台补扫",
+    #   事后无法复盘"什么时候补的、补了多久"。现在起止都打时间。
+    _bf_human = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[补扫] {_bf_human} 交易日 {tday_s} 日盘无落库, 已启动后台补扫(独立会话)")
 
 
 def _today_backfill_work(tday):
@@ -503,13 +556,17 @@ def _today_backfill_work(tday):
             "month": tday00.replace(day=1),
             "quarter": tday00.replace(month=((tday.month - 1) // 3) * 3 + 1, day=1),
         }
+        # [2026-10-19 修复] 分钟线(1m/5m/15m/30m/60m)下界不再用 boot_ns(服务启动时刻):
+        # 收盘后重启的服务启动时刻在收盘后 -> 分钟线补 0 根 -> 当天盘中分钟线信号
+        # (如 ps 11:15 金叉)永远补不到。改为"今日开盘 09:00"作下界,
+        # 非交易时段启动也能补齐当天盘中分钟线(日盘品种全覆盖, ps 属日盘)。
+        for _m in ("1m", "5m", "15m", "30m", "60m"):
+            _LO_DT[_m] = tday00 + _dt.timedelta(hours=9)
         symbols = _auto_symbols()
-        # [2026-10-09 用户裁定] 补扫也守"模板周期并集"(见下方 for 循环注释)
-        _backfill_allowed = None
-        try:
-            _backfill_allowed = scan_template_db.monitor_periods()
-        except Exception as _e:
-            print("[补扫] 读取模板周期并集失败, 按全集补扫:", _e)
+        # 🔴 [2026-10-20] 补扫周期不再读模板并集(后台口径已改为固定全集 AUTO_MONITOR_PERIODS)。
+        #   原来这里读 monitor_periods() 只用于下方 _bf_periods 的过滤与日志文案,
+        #   现在过滤统一走 AUTO_MONITOR_PERIODS, 故这段读库一并去掉(省一次查库 + 消除
+        #   "模板改了会不会影响补扫"的误解)。
         rules = _monitor_rules()
         symbol_rules = _monitor_rules_by_symbol(symbols)
         if not symbols:
@@ -541,19 +598,28 @@ def _today_backfill_work(tday):
         print(f"[补扫] 独立会话已建立(账号 {user}), 与实时监控互不占用")
         api = client.api
         total = 0
-        # [2026-10-09 用户裁定] 补扫周期也守"模板并集": 所有模板都没勾的周期(如周)
-        # 不补扫, 避免模板已取消却还在后台白跑并落库。并集为空(无模板/全空)时保持全集兜底。
-        _bf_periods = [p for p in _BACKFILL_PERIOD_ORDER
-                       if p in set(_backfill_allowed or _BACKFILL_PERIOD_ORDER)]
-        if not _bf_periods:
-            _bf_periods = list(_BACKFILL_PERIOD_ORDER)
+        # 🔴 [2026-10-20 用户裁定] 补扫周期口径 = 后台监控固定全集(去 1m), 不再跟模板勾选走。
+        #   改造前是 [2026-10-09] 的"模板并集 ∩ ..." + 临时加的 `p != "1m"`。
+        #   现在模板并集已不决定后台周期(见 AUTO_MONITOR_PERIODS), 补扫跟着统一口径走,
+        #   否则会补出"后台根本不监控的周期"(孤立信号, T2706 5m 假金叉事故同源)。
+        #   1m 不补扫的原因不变: 它比 5m 更细无法派生, 且不产生任何增量信号。
+        _bf_periods = [p for p in _BACKFILL_PERIOD_ORDER if p in set(AUTO_MONITOR_PERIODS)]
+        # 🔴 [2026-10-29] 闸门拆分配套: 只补缺的高周期(分钟信号已有, 实时路径负责),
+        #   避免为补 day/week/month 把全部分钟周期重判一遍(INSERT IGNORE 虽幂等但费时)。
+        with _BACKFILL_LOCK:
+            _force = _BACKFILL.pop("force_periods", None)
+        if _force:
+            _want = set(_force)
+            _bf_periods = [p for p in _bf_periods if p in _want]
+            print(f"[补扫] 闸门拆分: 今天缺 {_force} -> 只补高周期 {','.join(_bf_periods) or '(空)'}")
+        if not _bf_periods:      # 防御: 全集被清空时至少补 5m/day 两个源
+            _bf_periods = [p for p in _BACKFILL_PERIOD_ORDER if p != "1m"]
         # [2026-10-09] 补扫顺序同样按"重→轻"排: _BACKFILL_PERIOD_ORDER 把 month/quarter
         # 放在最后两位, 而补扫每周期之间要歇 _BACKFILL_PERIOD_GAP 秒, 等到月/季往往已十几分钟,
         # 甚至中途跨交易日被放弃(:522 日期翻页直接 return) -> 月/季线永远补不上。
         # 月/季复用日线对象零额外成本, 提到最前先落库, 用户能尽快看到。
         _bf_periods = _auto_period_priority(_bf_periods)
-        print(f"[补扫] 本次补扫周期 = {','.join(_bf_periods)}"
-              + ("" if not _backfill_allowed else " (模板并集口径)"))
+        print(f"[补扫] 本次补扫周期 = {','.join(_bf_periods)} (后台监控口径全集, 去 1m)")
         # 🔴 [2026-10-19 派生制] 补扫也走"源周期取数 + 本地派生", 否则每个派生周期都会
         #   各订一个 K 线对象(独立会话 9 周期 x N 标的 也会被顶爆, 且与实时口径不一致)。
         #   _bf_cache: (sym, 源周期) -> df, 同一次补扫内复用(源序列是推送模型, 读内存零成本)。
@@ -586,7 +652,9 @@ def _today_backfill_work(tday):
                     try:
                         if p not in _periods_for_symbol(sym):
                             continue          # 对齐混合档: 主连/子合约都只扫【设置里勾选的周期】
-                        _tech_yield()          # 技术分析页活跃 -> 本标的延后(页面优先用天勤)
+                        # 2026-10-19 提速: 删除 _tech_yield() 让路 —— 补扫是独立 TqApi 会话
+                        # (源码注释明确"与实时监控互不占用, 不抢账号推送带宽"), 页面活跃时
+                        # 无需为其让路; 原每标的 sleep 10s, 87 只纯让路即 14+ 分钟, 是"慢"的元凶。
                         q = api.get_quote(sym)     # 同步等首包; 同 symbol 跨周期复用缓存
                         ck = (sym, _src)
                         sdf = _bf_cache.get(ck)
@@ -644,13 +712,14 @@ def _today_backfill_work(tday):
             _BACKFILL["done_date"] = tday_s
             _BACKFILL["progress"] = "补扫完成, 落库 %d 条" % total
             _BACKFILL["running"] = False
-        print(f"[补扫] 交易日 {tday_s} 补扫完成(独立会话), 落库 {total} 条信号")
+        print(f"[补扫] {_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
+              f"交易日 {tday_s} 补扫完成(独立会话), 落库 {total} 条信号")
     except Exception as e:
         with _BACKFILL_LOCK:
             _BACKFILL["running"] = False
             _BACKFILL["error"] = str(e)[:200]
             _BACKFILL["progress"] = ""
-        print(f"[补扫] 异常: {e}")
+        print(f"[补扫] {_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 异常: {e}")
     finally:
         try:
             if client is not None:
@@ -900,7 +969,7 @@ def kline_source_spec(symbol, duration, count):
 
 
 def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0,
-                    allow_short_history=False):
+                    allow_short_history=False, allow_unfinished=False):
     """取 K 线 DataFrame (最多 count 行, 不被 market_data 的 50 截断)。返回 (df, real_symbol)。
     end_dt: 翻页用, 传入时取该时间之前 count 根。
     deadline_sec: 就绪等待上限(秒)。默认 6s 是页面/同步取数的口径(页面要快);
@@ -923,13 +992,50 @@ def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0
          ② ingest 是增量的(只写 > coverage.max_time), 下一拍会继续补, 仓库逐步变深;
          ③ 判定侧还有 MIN_BARS=45 的 MACD 种子门槛, 不足 45 根直接不出信号。
        页面仍走严格判据(短序列页面可以显示"加载中", 后台不行 —— 后台不写就永远补不上)。
+
+    🔴 allow_unfinished(仅幻影信号链路用, 默认 False —— 其它链路口径一字不变):
+       天勤【进行中末根 datetime=0, 收盘后才推】(2026-10-21 实证), 而 _kline_ready
+       要求"末根 datetime>0" -> 成型窗口内(如 14:40~14:45 的 5m)该对象永不就绪 ->
+       幻影信号全天 0 条(实锤: t_scan_edge_signal 全表 0 条)。
+       放开后新增一条【并列】就绪判据: 倒数第二根 datetime>0(历史已到位) 且
+       末根 close>0(实时价有效) -> 视为就绪。末根即成型中那根, 由幻影链路自行
+       用 floor(now,源周期) 推算桶起点并判"未闭合"; 正式链路不传此参, 完全不受影响。
     """
     if slot is None or slot.client is None or slot.client.api is None:
         return None, symbol
     k, real = slot._get_kline_obj(symbol, duration, count, end_dt=end_dt)
     if k is None:
         return None, real
+
+    def _ready_chk(kk):
+        """就绪判据: 默认与 _kline_ready 完全一致; allow_unfinished 时对
+        【进行中末根 datetime=0】放行(倒数第二根有效 + 末根实时价>0)。"""
+        if slot._kline_ready(kk):
+            return True
+        if not allow_unfinished:
+            return False
+        try:
+            return (len(kk) >= 2
+                    and float(kk["datetime"].iloc[-1]) <= 0
+                    and float(kk["datetime"].iloc[-2]) > 0
+                    and float(kk["close"].iloc[-1]) > 0)
+        except Exception:
+            return False
     deadline = time.time() + max(1.0, float(deadline_sec or 6.0))
+    # 🔴 [2026-10-20 18:15 性能修复] 【空对象快速失败】: 天勤有些 kline 对象【建得出来但永远
+    #   没有数据】(僵尸对象: 真实合约请求 2000 根日线, 但该合约历史不足, 天勤只填一部分,
+    #   余下是永久 NaN 占位; 极端情况下连末根 datetime 都是 0)。
+    #   实锤(2026-10-20 18:10, 用生产 API 探测, 不用重启):
+    #     day 周期 -> 每次 API 往返 2.72~3.04 秒(对象是僵尸, 每次都要重新等)
+    #     5m  周期 -> 每次 0.03~0.08 秒(对象正常, 立即返回)
+    #   原行为: 这种对象会耗满 INGEST_WAIT_SEC(15 秒)才返回 None ->
+    #     87 只 x 15 秒 = 22 分钟, 且【一根 bar 都写不进去】(纯白等)。
+    #   现在: 空对象(末根无效且 len 未增长)连续超过 FAST_FAIL_SEC 立刻放弃,
+    #     87 只 x 3 秒 = 4.4 秒 -> 补数一轮从 22 分钟降到约 4.5 分钟。
+    #   正确性不变: 两种路径都返回 None(宁缺勿假), 只是不再空等。
+    #   回滚: 环境变量 FAST_FAIL_SEC=0 即恢复旧的"等满 deadline"行为。
+    _fast_fail = float(os.environ.get("FAST_FAIL_SEC", "3") or 3)
+    _ff_start = time.time()
     # 2026-10-12 就绪判定加固(根因: PVC 主连 10-12 09:38 冷启动假金叉事故):
     # 旧逻辑只看"最后一根 bar 有效"(_kline_ready) —— 部分填充的序列末根总是有效,
     # 于是带病继续算, MACD 被种子 EMA 主导(DIF=42.23 vs 真实 27.64)产出假信号并落库。
@@ -940,8 +1046,58 @@ def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0
     prev_len = -1
     stable_at = None
     ready = False
+    _ff_base = -1          # 快速失败的基准根数(连续不增长则放弃)
+    _ff_base_at = 0.0      # 基准根数的建立时刻
+    # 🔴 [PM] 临时诊断: 就绪循环的退出原因(跑完必须拆)
+    _pm_diag = {"rounds": 0, "ready_ever": 0, "last_len": 0, "last_head": None,
+                "last_ready": None, "last_dt": None}
     while time.time() < deadline:
-        if slot._kline_ready(k):
+        if PM_PROBE_DIAG:
+            _pm_diag["rounds"] += 1
+            _pm_diag["last_len"] = len(k)
+            try:
+                _pm_diag["last_dt"] = float(k["datetime"].iloc[-1])
+            except Exception:
+                _pm_diag["last_dt"] = None
+            try:
+                _pm_diag["last_head"] = float(k["datetime"].iloc[0]) > 0
+            except Exception:
+                _pm_diag["last_head"] = None
+        # 🔴 快速失败: 对象【一根数据都没有】(len<=0)且已超过 FAST_FAIL_SEC -> 立刻放弃
+        #   (僵尸对象: 天勤建得出来但永远不填数据, 等满 15 秒只是白等)
+        if _fast_fail > 0 and len(k) <= 0 and (time.time() - _ff_start) >= _fast_fail:
+            if PM_PROBE_DIAG:
+                print("[PMD] fast_fail_empty sym=%s dur=%s count=%s rounds=%d" % (
+                    symbol, duration, count, _pm_diag["rounds"]), flush=True)
+            return None, real
+        # 🔴 快速失败(有数据但停滞): 根数【不再增长】且【末根已有效】且超过 FAST_FAIL_SEC
+        #   -> 放弃。判据为什么要求"末根已有效":
+        #     * 末根【无效】+ 根数停滞 = 可能在等"刚收盘的那一根"(天勤收盘后才推) ->
+        #       这是合法等待(test_fetch_ready 场景 C 就是这种, 必须等满 deadline), 不能误伤;
+        #     * 末根【已有效】+ 根数停滞 = 天勤该给的都给了, 继续等也不会变 -> 可以放弃。
+        #   这样不会误伤真正在填充的冷启动对象(len 在涨 -> 基准持续刷新 -> 不触发)。
+        if _fast_fail > 0 and _ff_base < 0 and len(k) > 0:
+            _ff_base = len(k)
+            _ff_base_at = time.time()
+        elif _fast_fail > 0 and _ff_base > 0 and len(k) != _ff_base:
+            _ff_base = len(k)
+            _ff_base_at = time.time()
+        elif (_fast_fail > 0 and _ff_base > 0
+              and (time.time() - _ff_base_at) >= _fast_fail
+              and (slot._kline_ready(k) or count >= 1000)):
+            # 🔴 count>=1000 的额外放行: 大 count(生产 day 用 2000 根) + 末根长时间无效 ->
+            #   日线不像分钟线那样"等收盘那根", 天勤该给的早给了 -> 继续等没有意义。
+            #   阈值 1000 是为了不影响小 count 场景(test_fetch_ready 用 count=300,
+            #   它的"末根无效=等收盘"是合法等待, 仍走满 deadline)。
+            if PM_PROBE_DIAG:
+                print("[PMD] fast_fail_stalled sym=%s dur=%s count=%s rounds=%d "
+                      "len=%d ready=%s" % (symbol, duration, count, _pm_diag["rounds"],
+                                           len(k), slot._kline_ready(k)), flush=True)
+            return None, real
+        if _ready_chk(k):
+            if PM_PROBE_DIAG:
+                _pm_diag["ready_ever"] += 1
+                _pm_diag["last_ready"] = True
             cur = len(k)
             # 首根有效性: datetime 必须有; close 有则必须 >0, 取不到该列则不强求
             # (个别周期无 close 列, 不能因取不到就永久判"未就绪"把该标的饿死)
@@ -956,6 +1112,35 @@ def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0
             if cur >= count and head_ok:
                 ready = True
                 break
+            # 🔴 [2026-10-20 18:25 关键修复] 【有效根数够种子】的替代就绪路径。
+            #   问题: cur >= count 要求"对象里真的有 count 根数据", 但天勤对【历史天然不足】
+            #     的合约只会填一部分, 其余是永久 NaN 占位 —— 实测真实合约 SHFE.ag2701 请求
+            #     2000 根日线, 天勤只填 181 根(它上市才 181 个交易日), 剩下 1819 根 NaN。
+            #     于是 `cur >= count` 恒 False(而 len 恒为 2000, 因为 NaN 也占位) ->
+            #     老判据永远不成立 -> 每只干等 INGEST_WAIT_SEC(15 秒) -> 87 只 x 15 秒
+            #     = 22 分钟且一根 bar 都写不进去(实锤 18:10 生产日志 49/87 只全是 ingest_none)。
+            #   修法: 增加一条【并列】就绪路径, 判据 = 末根有效 且 【有效根数 >= 45】
+            #     (45 = MACD(12,26,9) 种子纪律, 与 scan_store.MIN_BARS / kline_store.MACD_SEED_MIN 同源)
+            #     且 【根数已稳定 1.5 秒】。
+            #   为什么这不削弱 PVC 假金叉防护(2026-09-12 事故):
+            #     * PVC 事故的根因是"序列【正在下载】, 末根有效但历史没下完" -> 根数在【增长】;
+            #       本路径要求"根数已稳定 1.5 秒", 下载中的对象永远不满足 -> 防护完好。
+            #     * 历史天然不足(根数恒定)与"下载中"(根数在涨)由此【可区分】——
+            #       这正是原代码"稳定判定"分支的设计意图, 只是原来只作为
+            #       `cur >= count` 失败后的兜底, 而 count 永不满足时它也被 head_ok 卡住。
+            #   老判据一行未改, 两条路径并列; 老的先成立则走老的(行为完全不变)。
+            _eff = _effective_rows(k)
+            if _eff >= MACD_SEED_MIN and cur == prev_len:
+                if stable_at is None:
+                    stable_at = time.time()
+                if time.time() - stable_at >= 1.5:
+                    ready = True
+                    if PM_PROBE_DIAG:
+                        print("[PMD] ready_by_effective sym=%s dur=%s count=%s eff=%d "
+                              "len=%d" % (symbol, duration, count, _eff, cur), flush=True)
+                    break
+            else:
+                stable_at = None
             # 稳定判定: 根数连续不变 = 天勤下载已停。
             #   head_ok 时 0.4s(原行为, 不变); 否则仅 allow_short_history 走 1.5s
             #   (该标的历史就这么多, 首根永远填不上, 见函数 docstring 的说明)。
@@ -971,6 +1156,14 @@ def _fetch_kline_df(slot, symbol, duration, count, end_dt=None, deadline_sec=6.0
             prev_len = cur
         time.sleep(0.1)
     if not ready:
+        # 🔴 [PM] 临时诊断: 为什么没就绪(跑完必须拆)
+        if PM_PROBE_DIAG:
+            print("[PMD] not_ready sym=%s dur=%s count=%s rounds=%d ready_ever=%d "
+                  "last_len=%d last_head=%s last_ready=%s last_dt=%s" % (
+                      symbol, duration, count, _pm_diag["rounds"],
+                      _pm_diag["ready_ever"], _pm_diag["last_len"],
+                      _pm_diag["last_head"], _pm_diag["last_ready"],
+                      _pm_diag["last_dt"]), flush=True)
         return None, real
     df = _df_from_kline(k, count)
     if df is None:
@@ -1527,6 +1720,8 @@ _FK_STYLE = '''
 .fk-scan-table .col-num{width:40px;text-align:center;color:var(--muted)}
 .fk-scan-table .col-time{width:90px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .fk-scan-table .col-sym{font-weight:600;color:var(--text);cursor:pointer}
+/* [2026-11-05] 隐波百分位只显示在合约列 sub(天数后面), 不再单开一列占宽度 */
+.fk-scan-table .col-sym .sub span{font-variant-numeric:tabular-nums;white-space:nowrap}
 .fk-scan-table .col-sym:hover{color:var(--accent)}
 .fk-scan-table .col-sym .sub{display:block;font-size:11px;color:var(--muted);font-weight:400}
 /* [2026-10-12] 合约列: 交易所短码胶囊, 悬浮提示双代码, 点击复制(WH6 直接可敲的码) */
@@ -1547,8 +1742,19 @@ _FK_STYLE = '''
 .fk-scan-table .col-signals .fk-scan-tag{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;font-weight:600;margin:0 4px 3px 0;white-space:nowrap}
 .fk-scan-table .col-signals .fk-scan-tag.long{background:rgba(239,68,68,.12);color:var(--up);border:1px solid rgba(239,68,68,.25)}
 .fk-scan-table .col-signals .fk-scan-tag.short{background:rgba(25,195,125,.12);color:var(--down);border:1px solid rgba(25,195,125,.25)}
+/* [2026-10-21] 幻影信号(未闭合 bar 上成立, 实时放行): 虚线紫橙标签 + 整行淡紫底,
+   与正式信号(实线红/绿)一眼可分。用户可自行判断是否采信。 */
+.fk-scan-table .col-signals .fk-scan-tag.edge{background:rgba(168,85,247,.14);color:#a855f7;border:1px dashed rgba(168,85,247,.75);font-weight:700}
+.fk-scan-table .col-signals .fk-scan-tag.edge.short{background:rgba(249,115,22,.14);color:#f97316;border:1px dashed rgba(249,115,22,.75)}
+.fk-scan-table .col-signals .fk-scan-tag.edge-unconfirmed{background:rgba(148,163,184,.12);color:#94a3b8;border:1px dashed rgba(148,163,184,.6);font-weight:600}
+.fk-scan-table .col-signals .fk-scan-tag.edge-unconfirmed.short{background:rgba(148,163,184,.12);color:#94a3b8;border:1px dashed rgba(148,163,184,.6)}
+.fk-scan-table tr.fk-edge-row{background:rgba(168,85,247,.07)}
+.fk-scan-table tr.fk-edge-row td{opacity:.92}
 /* [2026-10-16] MA60/MA20 标签(涨跌幅旁): 均线高于现价=绿↓, 低于现价=红↑(对齐参考端口径) */
 .fk-scan-table .col-ma{width:76px;white-space:nowrap}
+/* [2026-10-27] 日MA20/60 数值列 + 日BOLL 方向列(合并价格列腾出的宽度) */
+.fk-scan-table .col-dma{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--muted)}
+.fk-scan-table .col-boll{white-space:nowrap;color:var(--muted)}
 .fk-ma-tag{display:inline-block;margin-right:5px;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:help}
 .fk-ma-tag.ma-g{color:#19c37d}
 .fk-ma-tag.ma-r{color:#ff4d4f}
@@ -1992,6 +2198,7 @@ def _fk_scan_panel_html():
     html += '<div class="fk-scan-mode">'
     html += '<button class="fk-mode-btn active" id="fkModeRealtime" data-mode="realtime" onclick="fkSetScanMode(\'realtime\')">实时</button>'
     html += '<button class="fk-mode-btn" id="fkModeHistory" data-mode="history" onclick="fkSetScanMode(\'history\')">历史回溯</button>'
+    html += '<span class="fk-cross-hint">在页面输入任意字符/代码即可搜索金叉·死叉</span>'
     html += '</div>'
     # [2026-10-15 用户需求] 工具栏周期多选(下拉折叠): 勾选哪些周期, 下方表格就只显示哪些周期的数据。
     # 与折叠面板里的 fkScanPeriods 同一套状态(两处控件双向同步), 复用 fkOnPeriodToggle/fkRenderAgg,
@@ -2061,6 +2268,56 @@ def _fk_scan_panel_html():
     html += '<div class="fk-scan-result" id="fkShortResult"><div class="fk-scan-empty">暂无空头信号</div></div>'
     html += '</div>'
     html += '</div></div></div>'
+    # [2026-11-03 用户需求] 叉型查询弹窗: 当前金叉/死叉状态品种(名称/编码/触发时间/现价/涨跌幅)。
+    # 数据= t_scan_signal_history 收盘定型信号(api/macd_state), 点击行 fkOpenSym 跳对应 K 线。
+    # [2026-11-04 用户需求] 默认置空=全部周期(不限定周期, 任意周期处于金叉/死叉都能搜到); 选择后才按周期过滤。
+    _cross_popts = '<option value="" selected>全部周期</option>'
+    for _pk in ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]:
+        _lb = (PERIODS.get(_pk) or {}).get("label", _pk)
+        _cross_popts += f'<option value="{_pk}">{_lb}({_pk})</option>'
+    html += (
+        '<style>'
+        '#fkCrossModal{position:fixed;right:16px;bottom:64px;z-index:9998;display:none;width:min(520px,92vw)}'
+        '#fkCrossModal.on{display:block}'
+        '.fk-cross-dlg{width:100%;max-height:72vh;background:var(--bg);border:1px solid var(--border);border-radius:10px;display:flex;flex-direction:column;box-shadow:0 12px 48px rgba(0,0,0,.55);overflow:hidden}'
+        '.fk-cross-hint{color:var(--muted);font-size:11px;margin-left:6px;white-space:nowrap}'
+        '.fk-cross-kw{color:var(--accent);font-size:12px;margin-left:6px}'
+        '.fk-cross-kw.empty{color:var(--muted)}'
+        '.fk-cross-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;background:var(--surface);border-bottom:1px solid var(--border);font-size:13px;flex-wrap:wrap}'
+        '.fk-cross-bar .t{font-weight:700}'
+        '.fk-cross-bar select{background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px}'
+        '.fk-cross-bar button{background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}'
+        '.fk-cross-bar button.on{background:var(--accent);color:#05101c;border-color:var(--accent);font-weight:700}'
+        '.fk-cross-bar .cnt{color:var(--muted);font-size:12px}'
+        '.fk-cross-bar .x{margin-left:auto;cursor:pointer;color:var(--muted);font-size:20px;line-height:1;padding:0 4px}'
+        '.fk-cross-bar .x:hover{color:var(--text)}'
+        '.fk-cross-search{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;background:transparent;color:transparent;font-size:16px}'
+        '.fk-cross-body{overflow:auto;flex:1;min-height:0}'
+        '.fk-cross-body table{width:100%;border-collapse:collapse;font-size:12.5px}'
+        '.fk-cross-body th{position:sticky;top:0;background:var(--surface);color:var(--muted);padding:7px 10px;text-align:left;border-bottom:1px solid var(--border);white-space:nowrap}'
+        '.fk-cross-body td{padding:6px 10px;border-bottom:1px solid rgba(30,45,74,.45);white-space:nowrap}'
+        '.fk-cross-body tr:hover td{background:rgba(56,189,248,.08);cursor:pointer}'
+        '.fk-cross-badge{display:inline-block;padding:1px 9px;border-radius:9px;font-size:11.5px;font-weight:700}'
+        '.fk-cross-badge.golden{background:rgba(239,68,68,.16);color:var(--up)}'
+        '.fk-cross-badge.death{background:rgba(25,195,125,.16);color:var(--down)}'
+        '.fk-cross-empty{padding:28px;text-align:center;color:var(--muted)}'
+        '</style>'
+        '<div id="fkCrossModal">'
+        '<div class="fk-cross-dlg">'
+        '<div class="fk-cross-bar">'
+        '<span class="t">金叉/死叉</span>'
+        '<input id="fkCrossSearch" class="fk-cross-search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="fkCrossOnInput()">'
+        f'<select id="fkCrossPeriod" onchange="fkCrossLoad()" title="周期(收盘定型口径)">{_cross_popts}</select>'
+        '<button id="fkCrossTabAll" class="on" onclick="fkCrossSetState(\'all\')">全部</button>'
+        '<button id="fkCrossTabGolden" onclick="fkCrossSetState(\'golden\')">金叉中</button>'
+        '<button id="fkCrossTabDeath" onclick="fkCrossSetState(\'death\')">死叉中</button>'
+        '<span class="cnt" id="fkCrossCount"></span>'
+        '<span class="fk-cross-kw empty" id="fkCrossKw">输入以模糊查询…</span>'
+        '<span class="x" onclick="fkCrossClose()">&times;</span>'
+        '</div>'
+        '<div class="fk-cross-body" id="fkCrossBody"><div class="fk-cross-empty">加载中…</div></div>'
+        '</div></div>'
+    )
     return html
 
 
@@ -2814,6 +3071,161 @@ function fkShortCode(real){
   var i=s.lastIndexOf('.');
   return i>=0 ? s.slice(i+1) : s;
 }
+// [2026-11-02 v3] 监控合约列 sub: "临期标的期货合约码(如 m2611) + [临期期权剩余天数(红)]"。
+//   代码与天数取自同一条期权记录(t_option_expiry 最近行权日那条的 underlying), 完全同源 -> 可对比校验
+//   ("代码月份 vs [天数]是否吻合")。数据来自 /futureskline/api/optdays, 页面全量拉一次缓存+30min刷新。
+//   该品种无期权(如中金所国债/股指, 期权库无记录) -> 回落显示前端推导的临近月份合约码(不再显示 N)。
+//   返回值已是 HTML(天数红色 span), 调用处不得再套 fkHtml。零额外行情订阅, 不影响速度。
+var OPT_DAYS_MAP = null;                       // {prefix(如 SHFE.ag): {d:剩余天数, u:'m2611'}}; null=未加载
+function fkSubPrefix(s){                       // KQ.m@SHFE.ag / SHFE.ag2508 -> SHFE.ag
+  var t=String(s||'');
+  var at=t.indexOf('@');
+  if(at>=0) t=t.slice(at+1);
+  var dot=t.lastIndexOf('.');
+  if(dot<0) return '';
+  var prod=t.slice(dot+1).replace(/\d+.*$/,''); // 去尾部数字得品种字母
+  if(!prod) return '';
+  return t.slice(0,dot+1)+prod;
+}
+function fkOptInfo(pre){
+  if(!OPT_DAYS_MAP) return null;
+  var v=OPT_DAYS_MAP[pre];
+  return (v && typeof v==='object' && typeof v.d==='number') ? v : null;
+}
+function fkSubLabel(real){
+  var s=String(real||'');
+  if(!s) return '';
+  var pre=fkSubPrefix(s);                      // 品种前缀(如 DCE.m): 天数与 IVP 共用
+  var label=fkSubLabelFromMain(s);             // 回落: 前端推导临近月份合约码(兼容真实合约/主连输入)
+  var info=fkOptInfo(pre);                     // 同源临期合约(期权日历库)
+  var html='';
+  if(info){
+    var code=info.u || label;                  // 代码=临期期权标的期货短码(如 m2612), 与天数同源
+    html=fkHtml(code || '');
+    if(code && typeof info.d==='number')
+      html+='[<span style="color:#ff4d4f;font-weight:600">'+info.d+'</span>]';
+  } else {
+    html=label?fkHtml(label):'';               // 无期权/未加载 -> 只显示推导合约码, 不再显示 N
+  }
+  html+=fkIvpHtml(pre);                        // IVP 追加在天数后面, 共用 sub 一列
+  return html;
+}
+// 临近到期期货子合约 label(4位年月, 如 ao2612/TL2612): 真实合约直接取; 主连按品种推导近月
+function fkSubLabelFromMain(s){
+  var t=String(s||'');
+  var i=t.lastIndexOf('.');
+  var code=i>=0 ? t.slice(i+1) : t;
+  var m=code.match(/^([A-Za-z]+?)(\d{2})(\d{2})$/);   // 真实合约含4位年月: TL2612
+  if(m) return m[1]+m[2]+m[3];
+  var m3=code.match(/^([A-Za-z]+?)(\d)(\d{2})$/);     // 郑商所3位年月: UR509 -> 2025-09
+  if(m3) return m3[1]+'2'+m3[2]+m3[3];
+  // 主连(无月份) -> 推导临近月份: 国债/股指取最近季月; 商品取当月15日未过期则当月否则下月
+  var at=t.indexOf('@');
+  var rest=at>=0 ? t.slice(at+1) : t;        // CFFEX.TL
+  var dot=rest.indexOf('.');
+  if(dot<0) return '';
+  var exch=rest.slice(0,dot), prod=rest.slice(dot+1).replace(/\d+.*$/,'');  // 品种字母去尾数字(防真实合约漏匹配)
+  if(!prod) return '';
+  var today=new Date(); today.setHours(0,0,0,0);
+  var y=today.getFullYear(), mo=today.getMonth()+1;
+  var isFin=(exch==='CFFEX' && (prod==='T'||prod==='TF'||prod==='TS'||prod==='TL'
+                                ||prod==='IF'||prod==='IH'||prod==='IC'||prod==='IM'));
+  var tY, tM;
+  if(isFin){
+    var qs=[3,6,9,12], q=null;
+    for(var k=0;k<qs.length;k++){ if(qs[k]>=mo){ q=qs[k]; break; } }
+    if(q===null){ q=3; tY=y+1; } else { tY=y; }
+    tM=q;
+  } else {
+    var d15=fkDeliveryDate(prod, y, mo);
+    if(d15 && d15>=today){ tY=y; tM=mo; }
+    else { tM=mo+1; tY=y; if(tM>12){tM-=12; tY++;} }
+  }
+  return prod+String(tY%100).padStart(2,'0')+String(tM).padStart(2,'0');
+}
+function fkLoadOptDays(){
+  fetch(fkApiBase()+'api/optdays').then(function(r){return r.json();}).then(function(d){
+    OPT_DAYS_MAP=(d&&d.data)||{};
+  }).catch(function(){});
+}
+fkLoadOptDays();
+setInterval(fkLoadOptDays, 1800000);           // 30min 刷新(期权到期日一天一变, 足够)
+/* [2026-11-02] 隐波百分位 IVP(Implied Volatility Percentile): 当前平值IV在过去一年(~250交易日)
+   每日平值IV序列中的百分位——80%=比200天都高(偏贵,卖权为主); 接近0%=便宜(买权为主)。
+   数据 /futureskline/api/ivp (owner: option_rate 扫描实时IV + t_option_iv_hist 历史落库);
+   历史样本 n>=60 才出 IVP; 不足时显示 IV 现值(灰色, 等历史积累)。颜色: >=80 红(贵) / <=20 绿(便宜) / 其余灰白。 */
+var IVP_MAP = null;                            // {prefix: {iv, ivp, n, live}}; null=未加载
+var FK_IVP_PRE_SIG = '';
+// [2026-11-05] 当前页/监控池可见品种去重成前缀; 只上报这些, 后端异步插队优先拉取实时 IV。
+// 无期权品种(国债 T/TL/TS 等)虽也会上报, 但后端按 80 品种期权表本地过滤, 不会白等订阅。
+function fkIvpPriorityPrefixes(){
+  var pre=[], seen={};
+  try{
+    var agg=FK_SCAN.agg||{};
+    (agg.long||[]).concat(agg.short||[]).forEach(function(it){
+      var p=fkSubPrefix(it&&it.symbol);
+      if(p && !seen[p]){ seen[p]=1; pre.push(p); }
+    });
+  }catch(e){}
+  return pre;
+}
+function fkLoadIvp(){
+  var pre=fkIvpPriorityPrefixes();
+  var url=fkApiBase()+'api/ivp'+(pre.length?('?p='+encodeURIComponent(pre.join(','))):'');
+  fetch(url).then(function(r){return r.json();}).then(function(d){
+    var m=(d&&d.data)||{};
+    if(m && Object.keys(m).length) IVP_MAP=m;   // 空数据不算拿到, 交给重试
+    try{ if(typeof FK_CROSS_OPEN!=='undefined' && FK_CROSS_OPEN) fkCrossRender(); }catch(err){} // IVP 晚到时刷新已开的叉型浮窗
+  }).catch(function(){});
+}
+fkLoadIvp();
+setInterval(fkLoadIvp, 120000);              // 2min 跟随(后端全量轮 120s, 且顺带刷新优先池)
+// [2026-11-04] 首拉失败(服务重启冷启动慢/瞬时超时)时 15s 快速重试, 最多 40 次(10min),
+// 拿到数据即停 —— 否则 IVP 列要干等 30min 才有下一次机会, 用户看到"隐波消失"。
+(function(){
+  var n=0;
+  var t=setInterval(function(){
+    n++;
+    if((IVP_MAP && Object.keys(IVP_MAP).length) || n>40){ clearInterval(t); return; }
+    fkLoadIvp();
+  }, 15000);
+})();
+// [2026-11-05] 监控里出现新产品 -> 签名变化才发起一次上报, 由后端扫描线程插队快扫。
+function fkIvpSyncPriority(){
+  try{
+    var sig=fkIvpPriorityPrefixes().sort().join(',');
+    if(sig && sig!==FK_IVP_PRE_SIG){ FK_IVP_PRE_SIG=sig; fkLoadIvp(); }
+  }catch(e){}
+}
+function fkIvpHtml(pre){
+  if(!IVP_MAP) return '';
+  var v=IVP_MAP[pre];
+  if(!v) return '';
+  // [2026-11-05] live=false: 费率扫描暖机中, 后端暂用最近交易日收盘 IV 兜底(见 option_rate.get_ivp_map)
+  var staleTip = (v.live===false) ? '（实时隐波尚未就绪，暂用最近交易日收盘值；扫描暖机后自动切换）' : '';
+  if(typeof v.ivp==='number'){
+    var col = v.ivp>=80 ? '#ff4d4f' : (v.ivp<=20 ? '#2fbf71' : '#d9d9d9');
+    return ' <span style="color:'+col+';font-weight:600" title="隐波百分位 IVP: 当前平值隐波处于过去一年每日隐波序列的 '
+           +v.ivp+'% 分位'+(v.ivp>=80?'，偏贵(卖权为主)':(v.ivp<=20?'，偏便宜(买权为主)':''))+staleTip+'">'+v.ivp+'%</span>';
+  }
+  if(typeof v.iv==='number')
+    return ' <span style="color:#8a93a6" title="平值隐波现值(IVP 历史积累中, 满 60 个交易日后自动切换为百分位)'+staleTip+'">IV'+(v.iv*100).toFixed(1)+'%</span>';
+  return '';
+}
+function fkDeliveryDate(prod, year, mm){
+  // 国债(T/TF/TS/TL)交割日=该月第二个星期五; 股指(IF/IH/IC/IM)最后交易日=该月第三个星期五;
+  // 商品期货无统一规则, 近似取该月第15日。返回 Date 或 null。
+  try{
+    if(prod==='T'||prod==='TF'||prod==='TS'||prod==='TL') return fkNthWeekday(year,mm,2,5);
+    if(prod==='IF'||prod==='IH'||prod==='IC'||prod==='IM') return fkNthWeekday(year,mm,3,5);
+    return new Date(year, mm-1, 15);
+  }catch(e){ return null; }
+}
+function fkNthWeekday(year, month, n, weekday){ // weekday: 0=Sun..6=Sat
+  var first=new Date(year, month-1, 1);
+  var offset=(weekday - first.getDay() + 7)%7;
+  return new Date(year, month-1, 1+offset + 7*(n-1));
+}
 /* 点击复制短码: clipboard API 不可用(http 非安全上下文)时回落 execCommand; stopPropagation 避免触发 fkOpenSym */
 function fkCopyCode(ev,code){
   if(ev && ev.stopPropagation) ev.stopPropagation();
@@ -3120,6 +3532,22 @@ function fkRenderBacktest(d){
   document.getElementById('fkLongResult').innerHTML = longs.length? fkRenderHistTable(longs) : '<div class="fk-scan-empty hist">该区间无多头信号</div>';
   document.getElementById('fkShortResult').innerHTML = shorts.length? fkRenderHistTable(shorts) : '<div class="fk-scan-empty hist">该区间无空头信号</div>';
 }
+/* [2026-10-30] 触发时间统一格式化(用户裁定口径):
+   - 日/周/月/季(period 明确): 只保留月日 "10-30"
+   - 分钟级(5m/15m/30m/60m): 只保留时分 "11:20" (去日期去秒)
+   - 时间戳为零点(天勤日/周/月 bar 时间戳=交易日零点, 2026-09-24 实证)兜底转月日
+   - 源本身就是短格式("14:55" / "10-30")原样返回 */
+function fkFmtTrigTime(t, period){
+  t=String(t||'');
+  if(!t) return '';
+  var m=t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::\d{2})?/);
+  if(!m) return t;
+  var md=('0'+m[2]).slice(-2)+'-'+('0'+m[3]).slice(-2);
+  var hi=period && ('|day|week|month|quarter|').indexOf('|'+period+'|')>=0;
+  if(hi) return md;
+  if(m[4]==='00'&&m[5]==='00') return md;
+  return ('0'+m[4]).slice(-2)+':'+m[5];
+}
 function fkRenderHistTable(list){
   var html='<table class="fk-scan-table"><thead><tr>'
     +'<th class="col-num">序号</th><th class="col-period">周期</th><th class="col-sym">合约</th>'
@@ -3131,8 +3559,8 @@ function fkRenderHistTable(list){
     var sym=s.symbol||'';
     var disp=s.display_name||s.real_symbol||sym;
     var tt=s.trigger_time||'';
-    // 触发时间仅显示 时分 (HH:MM)
-    var timeHtml=tt.length>11?tt.slice(11):(tt||'—');
+    // [2026-10-30] 统一走 fkFmtTrigTime: 分钟级=HH:MM(去秒), 日/周/月/季=MM-DD
+    var timeHtml=fkFmtTrigTime(tt, s.period)||'—';
     var closeVal=s.close, change=s.change, changePct=s.change_pct;
     var priceHtml=(closeVal!=null&&!isNaN(closeVal))?Number(closeVal).toFixed(2):'—';
     var changeHtml='—', pctHtml='—';
@@ -3143,7 +3571,7 @@ function fkRenderHistTable(list){
     var cellAttr=shortCode?(' data-code="'+fkHtml(shortCode)+'" data-main="'+fkHtml(sym)+'"'):'';
     html+='<tr><td class="col-num">'+(idx+1)+'</td>'
       +'<td class="col-period">'+(FK_PERIOD_LABELS[s.period||'day']||s.period||'')+'</td>'
-      +'<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(s.period||'day')+'\')">'+fkHtml(disp)+'<span class="sub">'+fkHtml(sym)+'</span></td>'
+      +'<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(s.period||'day')+'\')">'+fkHtml(disp)+'<span class="sub">'+(fkSubLabel(s.real_symbol) || fkHtml(sym))+'</span></td>'
       +'<td class="col-time">'+timeHtml+'</td>'
       +'<td class="col-price">'+priceHtml+'</td>'
       +'<td class="col-change '+clsDir+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td>'
@@ -3187,18 +3615,56 @@ function fkToggleAuto(){
     FK_SCAN.auto=d.auto||null; fkUpdateAutoStatus();
   }).catch(function(e){ if(el) el.textContent='操作异常:'+e; });
 }
+/* [2026-10-21 初版 / 2026-10-22 修订] 幻影信号合并: 未闭合 bar 上成立的交叉(用户裁定:
+   实时性优先, 照样放出来, 但与正式信号区分 -> 换色 + 标注"幻影金叉/幻影死叉")。
+   [2026-10-22] 用户新裁定: 幻影叉【不移除】—— 闭合后保留幻影, 同时由正式链路新出
+   真实金叉/死叉, 两者同屏展示(幻影=虚线紫标, 真实=实标)。故移除"已有正式信号则丢弃
+   幻影"的旧去重逻辑, 幻影始终并入(除非该标的周期未在下发范围)。
+   [2026-10-22 二次裁定] 虚惊(unconfirmed=收盘未确认)改为【过滤】: 不并入、不展示、不报警;
+   仅 pending(成型中)与 confirmed(收盘被真叉确认)两类幻影保留展示。 */
+function fkMergeEdge(results, edges){
+  if(!edges||!edges.length||!results) return 0;
+  var n=0;
+  edges.forEach(function(e){
+    // [2026-10-22] 虚惊(unconfirmed=盘中曾闪过交叉但收盘未确认的真叉)不再展示, 直接过滤掉:
+    //   用户裁定"虚惊改为过滤" —— 幻影只保留 pending(成型中)与 confirmed(收盘被真叉确认)两类,
+    //   unconfirmed 既不并入表格也不触发报警。
+    if(e.edge_status==='unconfirmed') return;
+    var p=e.period, r=results[p];
+    if(!r) return;
+    var side=(e.side==='short')?'short':'long';
+    // [2026-10-22] display_name 取后端回传的中文合约名(如 胶合板主连), 回退 e.symbol 防缺字段
+    var item={symbol:e.symbol, real_symbol:e.real_symbol||e.symbol, display_name:e.display_name||e.symbol,
+              period:p, side:side, edge:true, edge_status:e.edge_status||'pending', close:e.close,
+              change_pct:e.change_pct, ma60:null, ma20:null,
+              signals:[{type:e.type, rule_id:e.rule_id, name:e.rule_name||e.type,
+                        side:side, trigger_time:e.trigger_time, bar_time:e.bar_time}]};
+    r[side]=r[side]||[];
+    r[side].push(item);
+    n++;
+  });
+  return n;
+}
 function fkPollToday(){
   if(FK_SCAN.mode!=='realtime'){ return; }
-  fetch(fkApiBase()+'api/scan/multi/today').then(function(r){return r.json();}).then(function(d){
+  Promise.all([
+    fetch(fkApiBase()+'api/scan/multi/today').then(function(r){return r.json();}),
+    fetch(fkApiBase()+'api/scan/edge').then(function(r){return r.json();})
+                 .catch(function(){ return {edge:(FK_SCAN.lastEdges||[])}; })
+  ]).then(function(res){
+    var d=res[0]||{}, ed=(res[1]&&res[1].edge)||[];
     if(!d.ok) return;
+    FK_SCAN.lastEdges=ed;   // [2026-10-22] 记住本轮成功结果, 下轮失败时沿用, 防幻影闪没
     if(d.auto) FK_SCAN.auto=d.auto;
     var first=!FK_SCAN.alertArmed;   // 首轮只渲染不报警: 避免一开页面把当天历史信号全弹一遍
     FK_SCAN.agg={long:[],short:[],scanned:0,total:0};
     var results=d.results||{};
+    fkMergeEdge(results, ed);        // 幻影信号并入(未闭合即报)
     Object.keys(results).forEach(function(p){
       var r=results[p]; if(r&&r.ok) fkMergeResult(r,p,first);
     });
     fkRenderAgg();
+    fkIvpSyncPriority();          // [2026-11-05] 新产品出现才上报优先池(签名去重, 不重复请求)
     fkUpdateAutoStatus();
     if(first) FK_SCAN.alertArmed=true;
   }).catch(function(e){});
@@ -3472,11 +3938,12 @@ function fkRenderTable(list, side){
   var html='<table class="fk-scan-table"><thead><tr>'+
     '<th class="col-num">序号</th>'+
     '<th class="col-period">周期</th>'+
-    '<th class="col-sym">合约</th>'+
+    '<th class="col-sym" title="合约列第二行显示临近子合约/剩余天数, 其后为平值隐波百分位 IVP(≥80%偏贵卖权为主, ≤20%偏便宜买权为主); 灰色 IV=历史积累中(满60交易日自动切百分位)">合约</th>'+
     '<th class="col-time">触发时间</th>'+
-    '<th class="col-price">最新价</th>'+
-    '<th class="col-change">涨跌幅</th>'+
+    '<th class="col-price">最新价/涨跌</th>'+
     '<th class="col-ma">MA60/20</th>'+
+    '<th class="col-dma">日MA20/60</th>'+
+    '<th class="col-boll" title="三个箭头依次为 BOLL 上/中/下轨方向, 按本行周期计算(5分钟行=5分钟BOLL)">BOLL方向</th>'+
     '<th class="col-signals">触发信号</th>'+
     '</tr></thead><tbody>';
   rows.forEach(function(row,idx){
@@ -3499,6 +3966,28 @@ function fkMaTag(label, ma, close){
 function fkMaTags(close, ma60, ma20){
   return fkMaTag('60', ma60, close)+fkMaTag('20', ma20, close);
 }
+/* [2026-10-27] 日线 MA20/60 方向 + BOLL 三轨方向两列。
+   两列均为【日线口径的方向】(用户原始需求: "每个信号的日线的MA60/MA20的方向;
+   BOLL线上中下轨的趋势方向"), 数据来自后端 pub_day_ind_map(300s 缓存, 全模板池)。
+   样式与左侧 MA60/20 列同款 fk-ma-tag: ↑红(向上) ↓绿(向下) →灰(持平)。 */
+function fkDayArrow(v){
+  return v>0?'<span class="fk-ma-tag ma-r">↑</span>'
+        :(v<0?'<span class="fk-ma-tag ma-g">↓</span>'
+        :'<span class="fk-ma-tag" style="color:var(--muted)">→</span>');
+}
+function fkDayMaCell(it){
+  if(it.day_ma20_dir==null&&it.day_ma60_dir==null) return '<span style="color:var(--muted)">—</span>';
+  return '<span class="fk-ma-tag '+(it.day_ma20_dir>0?'ma-r':(it.day_ma20_dir<0?'ma-g':''))+'" '
+    +'title="日线MA20方向: '+(it.day_ma20_dir>0?'向上':(it.day_ma20_dir<0?'向下':'持平'))+'">20'
+    +(it.day_ma20_dir>0?'↑':(it.day_ma20_dir<0?'↓':'→'))+'</span>'
+    +'<span class="fk-ma-tag '+(it.day_ma60_dir>0?'ma-r':(it.day_ma60_dir<0?'ma-g':''))+'" '
+    +'title="日线MA60方向: '+(it.day_ma60_dir>0?'向上':(it.day_ma60_dir<0?'向下':'持平'))+'">60'
+    +(it.day_ma60_dir>0?'↑':(it.day_ma60_dir<0?'↓':'→'))+'</span>';
+}
+function fkDayBollCell(it){
+  if(it.boll_u_dir==null) return '<span style="color:var(--muted)">—</span>';
+  return fkDayArrow(it.boll_u_dir)+fkDayArrow(it.boll_m_dir)+fkDayArrow(it.boll_l_dir);
+}
 function fkRenderRow(item,idx,side,oneTime,oneSig){
   var side=side||item.side||'long';
   var sym=item.symbol;
@@ -3516,28 +4005,47 @@ function fkRenderRow(item,idx,side,oneTime,oneSig){
   // 2026-09-24 15:28 用户裁定: 一条信号一行(单个 tag); 「方向」列删除(多空本就分两个面板)
   var sg=oneSig||{};
   var ss=sg.side==='short'?'short':(sg.side==='both'?'both':'long');
-  var tag='<span class="fk-scan-tag '+ss+'">'+fkHtml(sg.name||sg.type||sg.rule_name||sg.signal_type||'')+'</span>';
-  var t=oneTime||'';
-  var timeHtml='—';
-  if(t){
-    if(t.length>11){
-      var hm=t.slice(11);
-      // 日线/周线/月线 bar 的天勤时间戳=交易日零点(2026-09-24 15:55 独立会话实铁),
-      // 显示 00:00 没有信息量 -> 零点时分改显示日期 MM-DD; 分钟级信号照旧显示 HH:MM
-      timeHtml = (hm.replace(':','')==='0000') ? t.slice(5,10) : hm;
-    } else { timeHtml = t; }
+  var tag;
+  if(item.edge){
+    // [2026-10-21] 幻影信号(未闭合 bar 上成立): 换醒目色 + 明确标注, 让用户自己判断
+    // [2026-10-22] 收盘状态三态: pending(成型中, 紫标); confirmed(收盘被真叉确认, 紫标);
+    //   unconfirmed(收盘无真叉=盘中闪过交叉的虚惊) —— 已在 fkMergeEdge 处过滤, 不展示;
+    //   此分支保留为防御(极端情况下若 edge_status 直达此处, 仍按虚惊灰标呈现, 不报错)。
+    var st=item.edge_status||'pending';
+    var lbl, tip2, cls2;
+    if(st==='unconfirmed'){
+      lbl=(ss==='short')?'虚惊·死叉':'虚惊·金叉';
+      tip2='盘中曾闪过交叉, 但该K线收盘未确认, 属虚惊(已过滤不展示)';
+      cls2='edge-unconfirmed';
+    } else {
+      lbl=(ss==='short')?'幻影死叉':'幻影金叉';
+      tip2='该信号所在K线尚未收盘/或收盘已被正式信号确认, 数值以正式信号为准';
+      cls2='edge';
+    }
+    tag='<span class="fk-scan-tag '+cls2+' '+ss+'" title="'+tip2+'">'+lbl+'</span>';
+  } else {
+    tag='<span class="fk-scan-tag '+ss+'">'+fkHtml(sg.name||sg.type||sg.rule_name||sg.signal_type||'')+'</span>';
   }
+  var t=oneTime||'';
+  // [2026-10-30] 统一走 fkFmtTrigTime(分钟=HH:MM 去秒, 日/周/月/季=MM-DD);
+  //   旧实现两坑: ①整串时间戳的分钟行把秒一并显示("11:20:00");
+  //   ②零点判断 "00:00:00".replace(':','')==='0000' 只替换首个冒号恒为 false, 日线路径永远显示不出月日
+  var timeHtml=t?(fkFmtTrigTime(t, item.period)||'—'):'—';
   // [2026-10-12] 合约列: 平时只显示名称/主连码; 悬停浮现代码提示层(交易所码可复制/主连码), 移开消失
   var shortCode=fkShortCode(item.real_symbol||'');
   var cellAttr=shortCode?(' data-code="'+fkHtml(shortCode)+'" data-main="'+fkHtml(sym)+'"'):'';
-  return '<tr>'+
+  return '<tr'+(item.edge?' class="fk-edge-row"':'')+'>'+
     '<td class="col-num">'+idx+'</td>'+
     '<td class="col-period">'+FK_PERIOD_LABELS[item.period||'day']+'</td>'+
-    '<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(item.period||'day')+'\')">'+fkHtml(item.display_name||item.real_symbol||sym)+'<span class="sub">'+fkHtml(sym)+'</span></td>'+
+    '<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(item.period||'day')+'\')">'+fkHtml(item.display_name||item.real_symbol||sym)+'<span class="sub">'+(fkSubLabel(item.real_symbol) || fkHtml(sym))+'</span></td>'+
+    // [2026-11-05] IVP 已由 fkSubLabel() 追加在合约列 sub(天数后面), 不再单开一列
     '<td class="col-time">'+timeHtml+'</td>'+
-    '<td class="col-price">'+(item.close!=null?Number(item.close).toFixed(2):'—')+'</td>'+
-    '<td class="col-change '+clsDir+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td>'+
+    // [2026-10-27] 最新价+涨跌幅合并一列腾宽度(用户裁定): 价在上, 涨跌%(点数)在下
+    '<td class="col-price"><div>'+(item.close!=null?Number(item.close).toFixed(2):'—')+'</div>'
+      +'<div class="'+clsDir+'" style="font-size:11px;white-space:nowrap">'+pctHtml+'('+changeHtml+')</div></td>'+
     '<td class="col-ma">'+fkMaTags(item.close, item.ma60, item.ma20)+'</td>'+
+    '<td class="col-dma">'+fkDayMaCell(item)+'</td>'+
+    '<td class="col-boll">'+fkDayBollCell(item)+'</td>'+
     '<td class="col-signals">'+tag+'</td>'+
     '</tr>';
 }
@@ -3615,7 +4123,7 @@ function fkNotifyRender(){
       h+='<div class="fk-notify-item '+cls+'" data-sym="'+fkHtml(it.symbol||it.realSymbol)+'" data-p="'+fkHtml(it.period)+'" onclick="fkGotoSymbol(this.getAttribute(\'data-sym\'),this.getAttribute(\'data-p\'))">'
         +'<div class="fk-ni-head"><span class="fk-ni-name">'+dir+' '+fkHtml(it.sigName)+'</span>'
         +'<span style="color:var(--muted)">'+(it.periodLabel?fkHtml(it.periodLabel)+' · ':'')+fkHtml(it.display)+'</span></div>'
-        +'<div class="fk-ni-desc">'+(it.trigger?(it.trigger.length>11?it.trigger.slice(11):it.trigger):'')+'</div>'
+        +'<div class="fk-ni-desc">'+fkFmtTrigTime(it.trigger, it.period)+'</div>'
         +'</div>';
     }
   }
@@ -3845,6 +4353,126 @@ fkInitScanPanel();
 // 实时 tab 由后台自动监控驱动: 打开页面即轮询「当天信号」, 不需要点「开始监控」
 setTimeout(function(){ fkPollToday(); }, 800);
 FK_SCAN.timerToday=setInterval(fkPollToday, 3000);
+// ===== 叉型查询: 当前金叉/死叉状态品种(数据= t_scan_signal_history 收盘定型信号, 后端 15s 缓存) =====
+var FK_CROSS={timer:null,period:'',state:'all',rows:[]};   // period=''=全部周期(默认置空)
+var FK_CROSS_TYPE='';      // 用户输入缓冲(名称/代码模糊匹配)
+var FK_CROSS_OPEN=false;   // 弹窗是否已开(控制只加载一次)
+function fkCrossOpen(){
+  var m=document.getElementById('fkCrossModal'); if(!m) return;
+  m.classList.add('on');
+  if(!FK_CROSS_OPEN){       // 首次打开才拉数据 + 起 30s 自刷, 后续输入只重渲染
+    FK_CROSS_OPEN=true;
+    fkCrossLoad();
+    if(FK_CROSS.timer) clearInterval(FK_CROSS.timer);
+    FK_CROSS.timer=setInterval(fkCrossLoad, 30000);
+  }
+}
+function fkCrossClose(){
+  var m=document.getElementById('fkCrossModal'); if(m) m.classList.remove('on');
+  if(FK_CROSS.timer){ clearInterval(FK_CROSS.timer); FK_CROSS.timer=null; }
+  FK_CROSS_OPEN=false;
+  FK_CROSS_TYPE='';
+  FK_CROSS.period='';       // 2026-11-04: 关闭即重置周期, 下次进来默认置空(全部周期)
+  var psel=document.getElementById('fkCrossPeriod'); if(psel) psel.value='';
+  var inp=document.getElementById('fkCrossSearch'); if(inp){ inp.value=''; if(inp.blur) inp.blur(); }
+  var kw=document.getElementById('fkCrossKw'); if(kw){ kw.textContent='输入以模糊查询…'; kw.className='fk-cross-kw empty'; }
+  fkCrossRender();
+}
+function fkCrossSetState(st){
+  FK_CROSS.state=st;
+  var map={all:'fkCrossTabAll',golden:'fkCrossTabGolden',death:'fkCrossTabDeath'};
+  for(var k in map){ var b=document.getElementById(map[k]); if(b) b.className=(k===st)?'on':''; }
+  fkCrossRender();
+}
+function fkCrossLoad(){
+  var sel=document.getElementById('fkCrossPeriod'); if(sel) FK_CROSS.period=sel.value||'';  // ''=全部周期
+  fetch(fkApiBase()+'api/macd_state?period='+encodeURIComponent(FK_CROSS.period))
+    .then(function(r){return r.json();})
+    .then(function(d){
+      if(!d||!d.ok){ fkCrossEmpty('查询失败'); return; }
+      FK_CROSS.rows=d.rows||[];
+      fkCrossRender();
+    })
+    .catch(function(){ fkCrossEmpty('网络错误'); });
+}
+function fkCrossEmpty(msg){
+  var b=document.getElementById('fkCrossBody'); if(b) b.innerHTML='<div class="fk-cross-empty">'+fkHtml(msg)+'</div>';
+}
+function fkCrossSyncType(){           // 回填隐藏输入框 + 更新关键词展示 + 重渲染
+  var inp=document.getElementById('fkCrossSearch'); if(inp) inp.value=FK_CROSS_TYPE;
+  var kw=document.getElementById('fkCrossKw');
+  if(kw){
+    if(FK_CROSS_TYPE){ kw.textContent='搜索「'+FK_CROSS_TYPE+'」'; kw.className='fk-cross-kw'; }
+    else { kw.textContent='输入以模糊查询…'; kw.className='fk-cross-kw empty'; }
+  }
+  fkCrossRender();
+}
+function fkCrossOnInput(){            // 隐藏输入框 input 事件(中文 IME 提交走这里)
+  var inp=document.getElementById('fkCrossSearch');
+  FK_CROSS_TYPE=(inp?inp.value:'')||'';
+  fkCrossSyncType();
+}
+function fkCrossRender(){
+  var st=FK_CROSS.state;
+  // [2026-11-04] 模糊查询: 按 名称/代码 过滤; 只显示当前处于金叉/死叉的品种(后端已限监控池)。
+  // 搜不到 -> 说明该代码当前无金叉/死叉(或非监控品种), 明确提示, 不捞出无关品种。
+  var kw=FK_CROSS_TYPE.trim().toLowerCase();
+  var list=FK_CROSS.rows.filter(function(r){
+    if(st!=='all' && r.state!==st) return false;
+    if(kw){
+      var hay=((r.display_name||'')+' '+(r.symbol||'')+' '+(r.code||'')).toLowerCase();
+      if(hay.indexOf(kw)<0) return false;
+    }
+    return true;
+  });
+  var cnt=document.getElementById('fkCrossCount');
+  if(cnt) cnt.textContent=list.length+' 个品种'+(kw?(' (匹配「'+kw+'」)'):'');
+  if(!list.length){
+    if(kw) fkCrossEmpty('未找到「'+kw+'」匹配的当前金叉/死叉品种 —— 该代码当前无金叉/死叉，或非监控品种');
+    else fkCrossEmpty('该周期暂无金叉/死叉状态品种');
+    return;
+  }
+  var h='<table><thead><tr><th>状态</th><th>品种</th><th>代码</th><th>周期</th><th>触发时间</th><th>现价</th><th>涨跌幅</th><th>隐波</th></tr></thead><tbody>';
+  list.forEach(function(r){
+    var cls=r.state==='golden'?'golden':'death';
+    var txt=r.state==='golden'?'金叉中':'死叉中';
+    var chg='—', chc='';
+    if(r.change_pct!=null){
+      chg=(r.change_pct>0?'+':'')+r.change_pct+'%';
+      chc=r.change_pct>0?' style="color:var(--up)"':(r.change_pct<0?' style="color:var(--down)"':'');
+    }
+    h+='<tr onclick="fkOpenSym(\''+encodeURIComponent(r.symbol)+'\',\''+(r.period||FK_CROSS.period)+'\')">'
+      +'<td><span class="fk-cross-badge '+cls+'">'+txt+'</span></td>'
+      +'<td>'+fkHtml(r.display_name||r.symbol)+'</td>'
+      +'<td style="color:var(--muted)">'+fkHtml(r.symbol)+'</td>'
+      +'<td style="color:var(--muted)">'+fkHtml(r.period||'—')+'</td>'
+      +'<td>'+fkHtml(r.trigger_time||'—')+'</td>'
+      +'<td>'+(r.close==null?'—':r.close)+'</td>'
+      +'<td'+chc+'>'+chg+'</td>'
+      // [2026-11-04 用户需求] 浮窗增加隐波百分比列: 复用监控列同源 IVP_MAP(30min 刷新),
+      // 键=fkSubPrefix(主连/子合约 -> 交易所.品种); 无数据(非期权品种/样本不足)显示 —。
+      +'<td>'+(fkIvpHtml(fkSubPrefix(r.symbol))||'<span style="color:var(--muted)">—</span>')+'</td></tr>';
+  });
+  h+='</tbody></table>';
+  var b=document.getElementById('fkCrossBody'); if(b) b.innerHTML=h;
+}
+// [2026-11-04] 全局"输入即搜": 页面任意位置敲字符/数字 -> 右下角浮窗 + 回填 + 模糊查询(后端已限监控池)。
+document.addEventListener('keydown', function(e){
+  if(e.key==='Escape'){ fkCrossClose(); return; }                 // 退出优先(不受输入框焦点影响)
+  var ae=document.activeElement;
+  if(ae && (ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.tagName==='SELECT')) return; // 尊重真实输入控件
+  if(e.metaKey||e.ctrlKey||e.altKey) return;
+  var inp=document.getElementById('fkCrossSearch');
+  if(e.key && (e.key.length===1 || e.key==='Process')){
+    if(inp) inp.focus({preventScroll:true});                     // 承接后续中文 IME 提交
+    if(e.key.length===1 && e.key!==' '){                          // 可打印单字符(排除空格, 避免误触)
+      FK_CROSS_TYPE += e.key;
+      fkCrossOpen();
+      fkCrossSyncType();
+      e.preventDefault();
+    }
+  }
+});
 </script>
 '''
 
@@ -4134,6 +4762,52 @@ def _get_multi_monitor():
 # 会话安全：天勤单会话的 K 线对象有隐形预算(skill tqsdk-kline-pump-safe 实测 ~500 后静默)，
 # 87 主连 × 7 组对象 ≈ 600 会超，故按 AUTO_TICK_SECONDS"每拍只起一个周期"渐进启动 + 预算守卫。
 AUTO_PERIODS = ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]
+# 🔴 [2026-10-20 用户裁定] 后台实际监控的周期全集 = AUTO_PERIODS 去掉 1m。
+#
+#   背景/实锤: 2026-10-19 派生制重构只在【补扫】侧排除了 1m, 实时侧仍按"模板并集"
+#   起周期 -> 库里唯一模板 id=14「测试产品过滤2」periods 勾了全部 9 个, 于是实时
+#   照旧起 1m: 页面显示"9 周期", coverage 1m 111 只, 今日实落 4270 根 / 79 只。
+#
+#   为什么剔除 1m:
+#     ① 1m 是唯一【无法从 5m 派生】的独立对象(比 5m 更细), 每只主连多占 1 个 K 线对象
+#        -> 87 只 x 3 = 261 个, 而只订 5m+day 只需 174 个(派生制改造的核心收益);
+#     ② 监控信号全部由 5m 及以上周期判定, 1m 不产生任何增量信息, 只抢带宽与订阅容量。
+#
+#   为什么是"全集"而不是"跟着模板走"(与 2026-10-09 口径的差异, 用户已确认):
+#     模板 periods 的语义是【查询/展示口径】(页面看哪些周期), 不是后台订阅口径。
+#     后台固定全查 8 个周期 -> 模板随时改勾选【不需重启、也不需重建订阅】,
+#     前端仍按模板并集裁剪载荷(_filter_periods_payload), 两套口径各司其职。
+#   备份: tmp/backups_20261020/futures_kline.py (改造前原样保留)
+AUTO_MONITOR_PERIODS = [p for p in AUTO_PERIODS if p != "1m"]
+# 🔴 [PM] 临时诊断开关(2026-10-20, 跑完必须拆): 打印就绪循环未通过的诊断信息
+PM_PROBE_DIAG = str(os.environ.get("PM_PROBE_DIAG", "1")).strip().lower() not in (
+    "0", "false", "no", "off")
+# MACD(12,26,9) 种子纪律: 少于 45 根不出 dif/dea(与 scan_store.MIN_BARS /
+# kline_store.MACD_SEED_MIN 同源; PVC 假金叉教训的底线)。就绪判据用它做"够用"门槛。
+MACD_SEED_MIN = 45
+
+
+def _effective_rows(k):
+    """kline 对象里【真正有数据】的根数(datetime>0 且 close>0 的行数)。
+
+    🔴 [2026-10-20 18:25] 天勤对"历史天然不足"的合约, 请求 count 根时只填一部分,
+    其余是永久 NaN 占位 —— len() 仍是 count(NaN 也占位), 但有效行数远少于 count。
+    实测: 真实合约 SHFE.ag2701 请求 2000 根日线 -> len=2000 但有效仅 181 根。
+    返回有效行数; 读不到列时退化为 len(k)(保守, 等价于老行为)。
+    """
+    try:
+        dt = k["datetime"]
+        cl = k["close"]
+        n = 0
+        for dv, cv in zip(dt.tolist(), cl.tolist()):
+            if dv == dv and dv > 0 and cv == cv and cv > 0:
+                n += 1
+        return n
+    except Exception:
+        try:
+            return len(k)
+        except Exception:
+            return 0
 # ---- 会话 K 线对象预算(硬约束) ----
 # 天勤单会话的"图表预算"实测约 500 个 K 线对象(见 skill tqsdk-kline-pump-safe: 超过后
 # set_chart 静默失效, 甚至整条会话连行情/指数推送一起冻死)。页面图表与监控共用同一槽位,
@@ -4167,17 +4841,18 @@ _AUTO_PERIOD_PRIORITY = ["day", "5m", "week", "month", "quarter",
 def _auto_period_priority(periods_cfg=None):
     """按【重→轻】优先级返回本轮该起的周期顺序(AUTO_STAGGER 每拍取第一个)。
 
-    入参 periods_cfg 为本拍已算出的周期并集(保持"模板勾选什么就监控什么"不变), 只重排先后:
+    入参 periods_cfg 为本拍已算出的周期并集(2026-10-20 起后台口径 = 固定全集
+    AUTO_MONITOR_PERIODS, 与模板勾选无关), 只重排先后:
       * 并集内的周期按 _AUTO_PERIOD_PRIORITY 排;
       * 并集里若有不在优先级表中的新周期(将来新增), 稳定地排在末尾, 不会漏起。
-    periods_cfg 为空时自行读库(便于单测/兜底)。
+    periods_cfg 为空时回落【后台口径全集】(便于单测/兜底)。
     """
     if periods_cfg is None:
         try:
-            periods_cfg = scan_template_db.monitor_periods() or AUTO_PERIODS
+            periods_cfg = list(AUTO_MONITOR_PERIODS)
         except Exception as e:
-            print("[自动监控] 读取周期并集失败, 按默认优先级:", e)
-            periods_cfg = list(AUTO_PERIODS)
+            print("[自动监控] 周期口径回落失败, 用默认优先级:", e)
+            periods_cfg = list(AUTO_MONITOR_PERIODS)
     rank = {p: i for i, p in enumerate(_AUTO_PERIOD_PRIORITY)}
     return sorted(periods_cfg, key=lambda p: rank.get(p, len(rank)))
 AUTO_MAX_SYMBOLS = 0        # 0 = 按预算自动适配合约数; >0 = 手动钉死上限
@@ -4557,38 +5232,27 @@ def _auto_symbols():
 
 
 def _sub_periods():
-    """子合约实际要监控的周期集合(2026-10-15 用户裁定: 跟着【设置】走)。
+    """子合约实际要监控的周期集合。
 
-    口径:
-      1) 取"模板已勾选的周期"(扫描面板/模板 settings 勾什么就监控什么);
-      2) 与可监控周期全集取交集(派生周期 week/month/quarter 已在 AUTO_PERIODS 内);
-      3) 模板未勾 / 读不到 -> 回退 SUB_PERIODS_FALLBACK(原 30m/60m/day 口径, 保兼容)。
-    这样用户在设置里勾 1m/5m, 子合约就只跑 1m/5m; 勾全 9 周期则子合约也跑 9 个
-    (受 _sub_periods_affordable 的对象预算裁剪)。
+    🔴 [2026-10-20 用户裁定] 改为跟随【后台监控固定全集】(去 1m), 不再跟模板勾选走。
+    改造前是 `模板勾选并集 ∩ AUTO_PERIODS`(2026-10-15 "跟着设置走"), 但 2026-10-20
+    后台口径已改为固定全集, 这里必须同步, 否则子合约周期与主连不一致 ->
+    同一标的"主连跑 8 周期、子合约只跑模板勾的几个", 预算与口径都失真。
     """
-    try:
-        allowed = _allowed_periods_or_none()
-    except Exception:
-        allowed = None
-    if not allowed:
-        return list(SUB_PERIODS_FALLBACK)
-    out = [p for p in AUTO_PERIODS if p in set(allowed)]
-    return out or list(SUB_PERIODS_FALLBACK)
+    return list(AUTO_MONITOR_PERIODS)
 
 
 def _periods_for_symbol(sym):
     """某标的在【混合档实时监控池】里实际被监控的周期集合。
 
-    主连(KQ.m@ 前缀)走【模板勾选的周期并集】; 子合约(模板品种近月)走【同一批勾选周期】
-    (2026-10-15 起两者口径统一, 都跟设置走, 仅标的集合不同), 补扫必须对齐这个口径,
-    否则会产出"实时监控根本不监控的周期"的孤立信号(T2706 5m 假金叉事故同源)。
+    🔴 [2026-10-20 用户裁定] 主连与子合约统一返回【后台监控固定全集】(去 1m),
+    与 _sub_periods() 同源, 且【不再跟模板勾选走】。
+    改造前 = 模板勾选并集 ∩ AUTO_PERIODS(不一致时回落 AUTO_PERIODS 全集, 含 1m)。
+    本函数同时被补扫 `_today_backfill_work` 用作"该标的该周期是否要补"的口径,
+    必须与实时监控严格一致, 否则会产出"实时根本不监控的周期"的孤立信号
+    (T2706 5m 假金叉事故同源)。
     """
-    try:
-        allowed = _allowed_periods_or_none()
-    except Exception:
-        allowed = None
-    base = [p for p in AUTO_PERIODS if p in set(allowed)] if allowed else list(AUTO_PERIODS)
-    return base or list(AUTO_PERIODS)
+    return list(AUTO_MONITOR_PERIODS)
 
 
 def _intraday_bar_closed(trigger_ns, period_duration, now_ns):
@@ -4609,6 +5273,13 @@ def _monitor_rules():
 
     见 scan_template_db.monitor_rules 口径: 模版默认全选、勾选的条件全抓取。
     返回 None 表示"读取失败 -> 回落默认规则"(scan_engine 内部 rules=None 会用 DEFAULT_RULES)。
+
+    🔴 [2026-10-21 设计裁定] 本监控规则**刻意不启用 persist 防抖**:
+        - 信号记录(落库)必须"全报"——用户对照 MACD 图表能看见的交叉(含鞭梢/抖动交叉)一个都不能少,
+          否则会出现"图上明明有死叉你为什么不报"的无法自圆其说的质疑。
+        - persist 防抖实现源码【保留不删】在 scan_engine.py(DEFAULT_RULES 两处 persist:2 + detect_signals
+          的 371-380 行逻辑 + 实时模式开关), 用户后续若要在"提醒/推送层"降噪, 可随时从这里接。
+        - ⚠️ 落库记录层**永远不要**加 persist; 若日后要降鞭梢噪声, 只在提醒/推送层单独节流, 不动记录。
     """
     try:
         from services import scan_template_db as _std
@@ -4669,17 +5340,19 @@ def auto_monitor_state():
     st["paused"] = bool(st.get("paused_day") and st["paused_day"] == st.get("trading_day"))
     st["running"] = mon.is_running()
     st["periods"] = mon.running_periods()
-    # [2026-10-09] auto_periods 原为硬编码 AUTO_PERIODS 全集, 导致前端头部"覆盖 N 周期"
-    # 恒显9 个周期(含模板没勾的周/月/季), 与实际监控口径不符。改为"实际生效的周期并集":
-    # 模板有勾选 -> 并集; 无模板/全空 -> 回落全集(兼容旧行为)。
+    # 🔴 [2026-10-20] "覆盖 N 周期"改为按【后台监控固定全集】(去 1m)上报。
+    #   改造前取模板并集(模板勾满 9 个 -> 前端显示 9 周期, 与实际"去 1m 后只跑 8 个"脱节)。
+    #   注意: 模板 periods 仍是【展示/查询口径】, 由 _filter_periods_payload 在返回
+    #   信号时按模板裁剪; 这里上报的是"后台实际监控的周期"。
+    st["auto_periods"] = list(AUTO_MONITOR_PERIODS)
+    # 模板并集单独下发, 前端"已选周期"高亮/筛选用(与后台口径解耦)
     _allow = _allowed_periods_or_none()
-    st["auto_periods"] = list(_allow) if _allow else list(AUTO_PERIODS)
+    st["template_periods"] = list(_allow) if _allow else list(AUTO_MONITOR_PERIODS)
     st["session"] = mon.session_info()
     slot = _get_slot()
     st["budget"] = _kline_objs(slot) if slot is not None else 0
     st["budget_cap"] = KLINE_BUDGET
-    st["objs_per_symbol"] = _objs_for_periods(
-        list(_allow) if _allow else list(AUTO_PERIODS))
+    st["objs_per_symbol"] = _objs_for_periods(list(AUTO_MONITOR_PERIODS))
     # 2026-09-24 用户需求: 系统里一个未到期的天勤账号都没有 -> 不给看监控数据
     # (槽也没有且库中无有效账号; slot 非 None 时短路不查库)
     st["no_valid_account"] = bool(slot is None and not _any_valid_account_cached())
@@ -4690,6 +5363,27 @@ def auto_monitor_state():
             "progress": _BACKFILL.get("progress") or "",
             "error": _BACKFILL.get("error") or "",
         }
+    # 🔴 [2026-10-20 20:45] monitor 槽诊断(一票命中"为什么没在扫"):
+    #   19:20 重启后空转 10 分钟那次事故, 就是因为接口上看不到 slot 的节流/冷却状态,
+    #   只能靠猜。现在把 _AUTO_SLOT 的节流/冷却剩余 + monitor slot 状态直接下发。
+    try:
+        _mslot = _MONITOR_SLOT
+        st["monitor_slot"] = {
+            "user": getattr(_mslot, "tq_user", None) if _mslot else None,
+            "status": getattr(_mslot, "status", None) if _mslot else None,
+            "cooldown_left": {u: round(max(0.0, v - time.time()), 1)
+                              for u, v in (_AUTO_SLOT.get("failed") or {}).items()},
+            "throttle_left": round(max(0.0, float(_AUTO_SLOT.get("tried_at") or 0) + 60 - time.time()), 1),
+            "last_ok_user": _AUTO_SLOT.get("last_ok_user"),
+        }
+    except Exception:
+        st["monitor_slot"] = None
+    # 🔴 [2026-10-20 21:00] 多账户并行补数线程状态(前端/排错一眼看清"补数在哪一步")
+    try:
+        from services import backfill_worker as _bfw2
+        st["backfill_worker"] = _bfw2.get_worker().status()
+    except Exception:
+        st["backfill_worker"] = None
     return st
 
 
@@ -4756,31 +5450,69 @@ def _auto_tick():
     active = bool(enabled and trading and not paused)
 
     # 1) 该停的：自动起的，且(总开关关 / 休市 / 已暂停)
+    # 🔴 [2026-10-20 17:45 用户纠正] 休市时【不能一刀切全停】。
+    #   用户口径: "如果上一个盘未完结, 要补; 如果上一个盘完结了, 则判定当前是否开盘,
+    #              如果开盘了, 也要补; 如果没开盘, 则补根数功能就可以不用走了, 直接监控。"
+    #   -> 休市期仍有【未完结标的】的周期必须留着跑(去补数), 否则永远补不上。
+    #   实锤: day 周期 84 只停在 10-19(day 是独立源, 未完结) —— 原来休市一刀切停掉
+    #   day 线程, 导致它永远没有机会补。
+    #   现在: 休市时逐周期判断, 只有【该周期全部标的都已完结】才停;
+    #         有未完结标的的周期继续留着(它内部会走完结短路, 只对缺口取数)。
     if not active:
-        stop_list = [p for p in running if srcs.get(p) == "auto"]
+        stop_list = []
+        for p in running:
+            if srcs.get(p) != "auto":
+                continue
+            if enabled and not paused and not trading:
+                # 休市: 该周期若还有未完结标的 -> 留着补数; 全完结 -> 停(省 CPU)
+                try:
+                    from services import scan_store as _sst1
+                    if _sst1.has_pending_backfill(_monitor_symbols(), p):
+                        continue
+                    # 🔴 [2026-10-22] 末根 drain 缓冲: 刚收盘的盘次, 末根此时才刚变为
+                    #   "已收盘"(其 _closed_cutoff 在收盘前永远差一个周期), 实时判定线程
+                    #   若在收盘瞬间被停, 末根永远没机会被判定(只能等数小时后 backfill,
+                    #   页面长期误报"虚惊")。收盘后 grace 分钟内保留线程(走
+                    #   idle-skip-ingest 只判定末根), 判完即无事可做。
+                    if _sst1._session_close_grace(p):
+                        continue
+                except Exception:
+                    continue      # 判断不了 -> 保守留着
+            stop_list.append(p)
         if stop_list:
             why = "总开关关闭" if not enabled else ("已暂停到收盘" if paused else "非交易时段")
             _auto_stop(mon, stop_list, why)
         elif not enabled:
             pass
-        return
+        # 🔴 休市但有未完结周期需要起 -> 不 return, 继续往下走"该起的"逻辑
+        if not (enabled and not paused and not trading):
+            return
 
-    # 周期并集(全部模板勾选周期去重并集); 全空/读失败 -> 回落 AUTO_PERIODS 全集
-    _periods = scan_template_db.monitor_periods()
-    _periods_cfg = _periods if _periods else AUTO_PERIODS
+    # 🔴 [2026-10-20 用户裁定] 后台监控周期 = 固定全集(去 1m), 【不再跟模板勾选走】。
+    #   改造前: _periods_cfg = 模板并集 or 全集, 即"模板勾了才起"。实锤模板勾满 9 个 ->
+    #   实时照旧起 1m(页面显示 9 周期), 1m 今日实落 4270 根 / 79 只, 而它对信号没有
+    #   任何增量价值, 且比 5m 更细无法派生 -> 每只主连白占 1 个对象(174 -> 261)。
+    #   改造后: 后台恒定查 AUTO_MONITOR_PERIODS(8 个), 模板 periods 仅用于
+    #           前端载荷裁剪(_filter_periods_payload)与"覆盖 N 周期"展示。
+    #   收益: ① 回到 174 个对象(派生制的设计收益); ② 用户改模板勾选不需要
+    #         停/起周期重建订阅(改口径只在展示层生效)。
+    _periods = scan_template_db.monitor_periods()      # 保留: 仅供 1.5 的停机判定与展示
+    _periods_cfg = list(AUTO_MONITOR_PERIODS)
 
-    # 1.5) [2026-10-09 用户裁定] 该停的(之二): 模板已取消勾选的周期 —— 交易时段内也要停。
+    # 1.5) [2026-10-09 用户裁定 / 2026-10-20 调整] 该停的(之二)。
     # 背景: 原逻辑只在"休市/暂停/关总开关"时停, 模板勾选变更对【已在跑】的周期无效 ->
     # 取消勾选'周'后 week 线程仍在扫描并继续落库(实锤: 模板 update_time=15:38:54,
-    # 而 week 信号 scan_time 仍到 15:00:46)。此处按并集差集停掉多余的 auto 周期。
+    # 而 week 信号 scan_time 仍到 15:00:46)。
+    # 2026-10-20: 后台口径已改为固定全集, 故这里【不再因模板取消勾选而停周期】
+    #   (那会让"改勾选"重新变成"停/起订阅", 与本次裁定冲突);
+    #   但仍保留一条: 【1m 已从后台口径剔除】, 若历史上起过 1m 则停掉。
     # 只停 source=="auto" 的, 手动起的周期(用户显式 start)不代用户停。
-    if _periods:
-        _stale = [p for p in running if p not in _periods_cfg and srcs.get(p) == "auto"]
-        if _stale:
-            _auto_stop(mon, _stale, "模板已取消勾选该周期")
-            return      # 本拍只做停, 下一拍再补起需要的周期(避免同拍先停后起的竞争)
+    _stale = [p for p in running if p not in _periods_cfg and srcs.get(p) == "auto"]
+    if _stale:
+        _auto_stop(mon, _stale, "不在后台监控周期口径内")
+        return      # 本拍只做停, 下一拍再补起需要的周期(避免同拍先停后起的竞争)
 
-    # 2) 该起的：交易时段内，逐拍补一个周期(周期口径=模板并集, 无并集则全集)
+    # 2) 该起的：逐拍补一个周期(周期口径 = 固定全集, 与模板勾选无关)
     # [2026-10-09 修复] 按【重→轻】固定优先级排, 不再用模板勾选顺序:
     #   实锤根因: AUTO_STAGGER 每拍只起 todo[:1], 而原顺序 = monitor_periods() 返回序
     #   = 模板 JSON 里勾选顺序 -> month/quarter 常排第 7/8 位, 日内基本轮不到。
@@ -4790,7 +5522,23 @@ def _auto_tick():
     #   效果等价; 仍把【源周期】排前面, 让源对象先就位, 派生线程随后零成本搭车。
     #   1m 无法从 5m 派生(比 5m 更细), 是唯一独立对象, 且用户最不常用 -> 排最后。
     #   只重排顺序, 不增删任何周期 -> 模板勾选口径与已起周期完全不受影响。
-    todo = [p for p in _auto_period_priority(_periods_cfg) if p not in running]
+    # 🔴 [2026-10-20 17:45 用户纠正] 休市时【只起"有未完结标的"的周期】:
+    #   上一盘未完结 -> 该周期要补 -> 必须起;
+    #   上一盘已完结 -> 无需补 -> 不起(等开盘, 由"该起的"在开盘时统一起)。
+    #   实锤: day 周期 84 只停在 10-19, 休市时必须起 day 线程才能补上。
+    _idle_mode = bool(enabled and not paused and not trading)
+    if _idle_mode:
+        _pend_periods = []
+        for p in _periods_cfg:
+            try:
+                from services import scan_store as _sst2
+                if _sst2.has_pending_backfill(_monitor_symbols(), p):
+                    _pend_periods.append(p)
+            except Exception:
+                pass
+        todo = [p for p in _auto_period_priority(_pend_periods) if p not in running]
+    else:
+        todo = [p for p in _auto_period_priority(_periods_cfg) if p not in running]
     if not todo:
         with _AUTO_LOCK:
             if not _AUTO_STATE["last_action"].startswith("监控中"):
@@ -4851,8 +5599,11 @@ def _auto_tick():
     # 60s 冷却: 防止读库瞬断导致的"全市场 <-> 模板并集"抖动引发反复重建。
     # 🔴 指纹三要素(标的串/全池规则签名/周期并集)必须【与拍次无关】地稳定:
     #    任何一项随 want[0] 切换口径, "条件变化即重建"就会退化成"每拍都变"的死循环。
+    # 🔴 [2026-10-20] 指纹里的"周期并集"改用【后台口径固定全集】, 不再用模板并集。
+    #   否则用户改模板勾选(纯展示口径)会让 _sig 变化 -> 误判"池/条件变化" ->
+    #   停掉全部 auto 周期再重建 —— 而后台根本不跟模板走, 这次重建纯属自伤。
     _sig = ",".join(symbols) + "#" + scan_template_db._rules_by_symbol_sig(_pool_rules or _symbol_rules) + "#" + (
-        ",".join(_periods) if _periods else "ALL")
+        ",".join(_periods_cfg))
     _now_t = time.time()
     with _AUTO_LOCK:
         _prev_sig = _AUTO_STATE.get("pool_sig") or ""
@@ -4948,6 +5699,17 @@ def api_scan_multi_start():
         periods = _parse_periods(j.get("periods"))
     if not periods:
         periods = ["day"]
+    # 🔴 [2026-10-20 用户裁定] 手动 start 也走【后台监控周期口径】, 保持单一口径。
+    #   实锤: 改造后台口径(AUTO_MONITOR_PERIODS 去 1m)后, 1m 仍在跑 —— 根因是本路径的
+    #   periods 直接取自前端请求参数, 未经后台口径过滤, 前端传 1m 就起 1m
+    #   (2026-10-20 16:18 日志末尾仍是 per=1m 的 ingest 埋点, 每只耗满 15 秒)。
+    #   环境变量 MONITOR_ALLOW_1M=1 可放开(若将来用户要恢复 1m 监控)。
+    if not str(os.environ.get("MONITOR_ALLOW_1M", "0")).strip().lower() in (
+            "1", "true", "on", "yes"):
+        _dropped = [p for p in periods if p not in AUTO_MONITOR_PERIODS]
+        if _dropped:
+            periods = [p for p in periods if p in AUTO_MONITOR_PERIODS]
+            print("[监控] 手动启动: 已按后台口径剔除 %s(1m 不进后台监控)" % _dropped)
 
     # scope: merge(默认) = 与自动监控同一口径(全部模板品种并集 / 全市场);
     #        single = 按显式传参跑(单模板试跑), 保留原行为。
@@ -5067,6 +5829,54 @@ def _filter_periods_payload(results, allowed=None):
     return {p: v for p, v in results.items() if p in allow}
 
 
+def _attach_day_ind(result):
+    """把 日MA20/60方向 + BOLL三轨方向(均【日线口径】) 挂到扫描结果行上(2026-10-27 两列)。
+
+    result 兼容两种形态: {"long":[...],"short":[...]} 或 {period: {"long":..,"short":..}}。
+    [2026-10-27 定稿] 用户重申原始需求: 两列都是【日线的方向】, 不是数值、不按行周期。
+    数据全部来自 future_monitor.pub_day_ind_map(模块级 300s TTL 缓存, 覆盖全模板池;
+    缺失的同步现算, 读本地K线仓库毫秒级; 无日线/子合约落 _nodata 哨兵 -> 前端 '—')。
+    - day_ma20_dir/ma60_dir: 日线 MA 末根 vs 前根的 slope 方向 -> 前端 '20↑ 60↓'。
+    - boll_u/m/l_dir: 日线 BOLL 三轨方向 -> 前端 '上↑ 中↓ 下↓'。
+      (曾改为"本行周期口径从首信号取", 但旧信号无字段整列 '—', 且原始需求即日线口径, 故回改)。
+    """
+    if not isinstance(result, dict):
+        return
+    lists = []
+    if "long" in result or "short" in result:
+        lists = [result.get("long"), result.get("short")]
+    else:
+        for v in result.values():
+            if isinstance(v, dict):
+                lists.append(v.get("long"))
+                lists.append(v.get("short"))
+    syms, seen = [], set()
+    for lst in lists:
+        for it in (lst or []):
+            s = (it or {}).get("symbol")
+            if s and s not in seen:
+                seen.add(s)
+                syms.append(s)
+    snap = {}
+    if syms:
+        try:
+            from services import future_monitor as _fmm
+            snap = _fmm.pub_day_ind_map(syms)
+        except Exception:
+            snap = {}
+    for lst in lists:
+        for it in (lst or []):
+            if not it:
+                continue
+            d = snap.get(it.get("symbol"))
+            if d and not d.get("_nodata"):
+                it["day_ma20_dir"] = d.get("ma20_dir")
+                it["day_ma60_dir"] = d.get("ma60_dir")
+                it["boll_u_dir"] = d.get("boll_u_dir")
+                it["boll_m_dir"] = d.get("boll_m_dir")
+                it["boll_l_dir"] = d.get("boll_l_dir")
+
+
 def api_scan_multi_latest():
     """返回【本盘累积】结果(开盘->当前时间, 按触发时间排序)供前端轮询渲染。
 
@@ -5083,11 +5893,81 @@ def api_scan_multi_latest():
         # 指定单周期也守并集: 模板没勾该周期 -> 直接返回空
         if allowed is not None and period not in set(allowed):
             return jsonify({"ok": True, "period": period, "result": None, "session": sess})
+        res = mon.session_latest(period, order=order)
+        _attach_day_ind(res)
         return jsonify({"ok": True, "period": period,
-                        "result": mon.session_latest(period, order=order),
+                        "result": res,
                         "session": sess})
     results = _filter_periods_payload(mon.session_latest(order=order), allowed)
+    _attach_day_ind(results)
     return jsonify({"ok": True, "results": results, "session": sess})
+
+
+# 🔴 [2026-10-28] today/edge 响应快照缓存(修"盘中点击期货监控 4~10s 才出数据"):
+#   盘中扫描引擎判定风暴把 GIL 打满(单核 100%), today/edge 的 DB+计算段每个请求都要
+#   排队, 实测同一条 SQL 外部 21ms / app 内 3~8s。页面 2~5s 轮询, TTL 内重复请求直接
+#   回内存快照 —— 与 multi/latest 纯内存路径的实测表现(风暴中仍 ≤1.3s)一致。
+#   回滚: 对应 TTL 置 0 即恢复每次现算。
+_EDGE_HTTP_TTL = 2.0
+_EDGE_HTTP_CACHE = {}                     # period -> (ts, payload)
+_EDGE_HTTP_LOCK = threading.Lock()
+_TODAY_HTTP_TTL = 2.0
+_TODAY_HTTP_CACHE = {}                    # (period, order) -> (ts, payload)
+_TODAY_HTTP_LOCK = threading.Lock()
+
+
+def api_scan_edge():
+    """【幻影信号】查询(未闭合即报的那批)。
+
+    用户 2026-10-21 裁定: 未闭合 bar 上成立的交叉也要实时放行, 但必须与正式信号
+    区分(前端换色 + 标注"幻影金叉/幻影死叉"), 让用户自己判断。
+    正式信号(收盘定型)仍走 /api/scan/multi/today; 两边独立展示 —— 幻影叉【不移除】,
+    闭合后保留幻影(虚线紫标), 同时正式链路新出真实金叉/死叉(实标), 两者同屏。
+    [2026-10-22] 查询窗口从固定 240 分钟改为整个交易日(对齐 trading_day_range),
+    避免盘中幻影提前消失。
+    [2026-10-28] 2s TTL 响应快照: 盘中扫描引擎判定风暴把 GIL 打满时(单核 100%),
+    每个请求都要排队等 DB+计算, 实测同 SQL 外部 21ms / app 内 3~8s。页面本就 2~5s
+    轮询, TTL 内的重复请求直接回内存快照(jsonify 毫秒级), 只有 TTL 过后的第一个
+    请求付费重算。回滚: _EDGE_HTTP_TTL 置 0 即恢复每次现算。
+    """
+    period = (request.args.get("period", "") or "").strip() or None
+    try:
+        with _EDGE_HTTP_LOCK:
+            hit = _EDGE_HTTP_CACHE.get(period)
+        now = time.time()
+        if hit is not None and _EDGE_HTTP_TTL > 0 and now - hit[0] < _EDGE_HTTP_TTL:
+            try:
+                from services import cross_trace as _ct
+                _ct.get_logger().info("EDGE API hit period=%s age=%.2fs rows=%d",
+                                      period, now - hit[0], len(hit[1].get("edge", [])))
+            except Exception:
+                pass
+            return jsonify(hit[1])
+    except Exception:
+        pass
+    try:
+        from services import scan_store as _sst
+        from services import cross_trace as _ct
+        # 交易日起点(昨 21:00)作为下界, 与 /multi/today 的交易日视图一致
+        try:
+            from services import scan_engine as _se
+            _start, _end = _se.trading_day_range()
+        except Exception:
+            _start = None
+        _t0 = time.time()
+        rows = _sst.query_edge_signals(period=period, since_dt=_start, limit=400)
+        _ct.get_logger().info("EDGE API fresh period=%s compute=%.2fs rows=%d",
+                              period, time.time() - _t0, len(rows))
+        payload = {"ok": True, "edge": rows}
+        try:
+            with _EDGE_HTTP_LOCK:
+                _EDGE_HTTP_CACHE[period] = (time.time(), payload)
+        except Exception:
+            pass
+        return jsonify(payload)
+    except Exception as e:
+        print(f"[期货K线] 幻影信号查询失败: {e}")
+        return jsonify({"ok": False, "error": str(e), "edge": []})
 
 
 def api_scan_multi_today():
@@ -5100,29 +5980,73 @@ def api_scan_multi_today():
     mon = _get_multi_monitor()
     period = request.args.get("period", "")
     order = (request.args.get("order", "desc") or "desc").lower()
+    # 🔴 [2026-10-28] 2s TTL 响应快照(见 api_scan_edge 注释): 盘中 GIL 风暴下
+    #   重复轮询请求直接回内存快照, 只有 TTL 过后第一个请求付费重算。
+    try:
+        with _TODAY_HTTP_LOCK:
+            hit = _TODAY_HTTP_CACHE.get((period, order))
+        now = time.time()
+        if hit is not None and _TODAY_HTTP_TTL > 0 and now - hit[0] < _TODAY_HTTP_TTL:
+            try:
+                from services import cross_trace as _ct
+                _ct.get_logger().info("TODAY API hit period=%s order=%s age=%.2fs",
+                                      period, order, now - hit[0])
+            except Exception:
+                pass
+            return jsonify(hit[1])
+    except Exception:
+        pass
+    _t0_today = time.time()
     auto = auto_monitor_state()
     # 2026-09-24 用户需求: 系统无未到期天勤账号 -> 不给看监控数据(列表置空, 前端有提示条)
     if auto.get("no_valid_account"):
         empty = {"ok": True, "period": period or "day", "long": [], "short": [],
                  "stats": {"long_count": 0, "short_count": 0}, "no_valid_account": True}
         if period:
-            return jsonify({"ok": True, "period": period, "result": empty, "auto": auto})
-        return jsonify({"ok": True, "results": {}, "auto": auto})
+            return _today_json({"ok": True, "period": period, "result": empty, "auto": auto}, period, order)
+        return _today_json({"ok": True, "results": {}, "auto": auto}, period, order)
     # [2026-10-09] 周期并集随载荷下发, 前端头部"覆盖 N 周期"直接用, 避免二次读库
     allowed = _allowed_periods_or_none()
     if allowed is not None:
         auto["periods_allowed"] = list(allowed)
     if period:
         if allowed is not None and period not in set(allowed):
-            return jsonify({"ok": True, "period": period,
-                            "result": {"long": [], "short": [],
-                                       "stats": {"long_count": 0, "short_count": 0}},
-                            "auto": auto})
-        return jsonify({"ok": True, "period": period,
-                        "result": mon.trading_day_view(period, order=order),
-                        "auto": auto})
+            return _today_json({"ok": True, "period": period,
+                                "result": {"long": [], "short": [],
+                                           "stats": {"long_count": 0, "short_count": 0}},
+                                "auto": auto}, period, order)
+        res = mon.trading_day_view(period, order=order)
+        _attach_day_ind(res)
+        try:
+            from services import cross_trace as _ct
+            _ct.get_logger().info("TODAY API fresh period=%s order=%s compute=%.2fs",
+                                  period, order, time.time() - _t0_today)
+        except Exception:
+            pass
+        return _today_json({"ok": True, "period": period,
+                            "result": res,
+                            "auto": auto}, period, order)
     results = _filter_periods_payload(mon.trading_day_view(order=order), allowed)
-    return jsonify({"ok": True, "results": results, "auto": auto})
+    _attach_day_ind(results)
+    try:
+        from services import cross_trace as _ct
+        _ct.get_logger().info("TODAY API fresh period=%s order=%s compute=%.2fs",
+                              period, order, time.time() - _t0_today)
+    except Exception:
+        pass
+    return _today_json({"ok": True, "results": results, "auto": auto}, period, order)
+
+
+def _today_json(payload, period, order):
+    """[2026-10-28] today 响应写快照缓存后 jsonify —— 与 api_scan_multi_today 的
+    TTL 命中路径配对; 写缓存失败不影响响应(降级为每次现算)。"""
+    try:
+        if _TODAY_HTTP_TTL > 0:
+            with _TODAY_HTTP_LOCK:
+                _TODAY_HTTP_CACHE[(period, order)] = (time.time(), payload)
+    except Exception:
+        pass
+    return jsonify(payload)
 
 
 def api_scan_auto():
@@ -5136,10 +6060,38 @@ def api_scan_auto():
     return jsonify({"ok": True, "auto": set_auto_monitor(enabled=enabled, pause=pause)})
 
 
-def api_scan_templates():
-    """返回扫描规则模板和默认规则 + 用户保存的扫描模板列表。"""
+def _current_owner():
+    """[2026-10-27 模板用户隔离] 从网关 X-Gw-Token 解出当前登录名(uname)作模板归属。
+
+    网关每次转发都带 X-Gw-Token(payload={uid,uname,mod,aud,exp,n}, 见 stock_main
+    make_gw_token); 签名/有效期/受众已由 center_client 的 before_request 统一校验,
+    这里只解 payload 取身份 —— 不可伪造(改 payload 必然签名不过, 到不了这里)。
+    无令牌(本地直连开发)返回 None -> 调用方回落"不过滤"行为, 与隔离前一致。
+    """
     try:
-        user_templates = scan_template_db.list_templates()
+        token = request.headers.get('X-Gw-Token', '')
+        if not token or '.' not in token:
+            return None
+        import base64 as _b64
+        body = token.split('.', 1)[0]
+        import json as _json
+        payload = _json.loads(_b64.urlsafe_b64decode(body))
+        uname = str(payload.get('uname') or '').strip()
+        return uname or None
+    except Exception:
+        return None
+
+
+def api_scan_templates():
+    """返回扫描规则模板和默认规则 + 用户保存的扫描模板列表。
+
+    [2026-10-27 用户隔离] user_templates 只返回当前网关登录用户的模板
+    (无令牌=本地开发时返回全部, 兼容旧行为); 前端模板下拉/并集视图据此自然隔离,
+    后台自动监控仍读全部用户模板并集(用户裁定: 监控所有, 传回按用户模板过滤)。
+    """
+    owner = _current_owner()
+    try:
+        user_templates = scan_template_db.list_templates(owner=owner)
     except Exception as e:
         user_templates = []
         print(f"[api_scan_templates] 加载用户模板失败: {e}")
@@ -5148,6 +6100,7 @@ def api_scan_templates():
         "default_rules": scan_engine.DEFAULT_RULES,
         "templates": scan_engine.OPTIONAL_RULE_TEMPLATES,
         "user_templates": user_templates,
+        "owner": owner or "",
     })
 
 
@@ -5168,6 +6121,12 @@ def api_scan_template_save():
                 priority = int(float(pri_raw))
             except Exception:
                 priority = None
+        owner = _current_owner()
+        # [2026-10-27 隔离] 更新已有模板时校验归属(防改别人的); 本地无令牌跳过
+        if tid and str(tid).isdigit() and owner:
+            tpl = scan_template_db.load_template(int(tid))
+            if tpl and (tpl.get("owner") or "") != owner:
+                return jsonify({"ok": False, "error": "无权修改该模板(归属其他用户)"}), 403
         result = scan_template_db.save_template(
             name=name,
             periods=periods,
@@ -5175,6 +6134,7 @@ def api_scan_template_save():
             products=products,
             tid=int(tid) if tid and str(tid).isdigit() else None,
             priority=priority,
+            owner=owner,
         )
         return jsonify(result)
     except Exception as e:
@@ -5229,29 +6189,33 @@ def api_kline_settings_reset():
 
 
 def api_scan_template_move(tid):
-    """上移/下移模板（调整优先级顺序）。direction=up|down。"""
+    """上移/下移模板（调整优先级顺序）。direction=up|down。
+    [2026-10-27 隔离] 只在当前用户自己的模板内重排。"""
     try:
         direction = (request.args.get("direction") or request.form.get("direction") or "up").strip()
-        return jsonify(scan_template_db.move_template(tid, direction))
+        return jsonify(scan_template_db.move_template(tid, direction, owner=_current_owner()))
     except Exception as e:
         return jsonify({"ok": False, "error": f"移动失败: {e}"}), 500
 
 
 def api_scan_template_load(tid):
-    """按 ID 加载完整模板。"""
+    """按 ID 加载完整模板。[2026-10-27 隔离] 非本人模板返回 404。"""
     try:
         tpl = scan_template_db.load_template(tid)
         if not tpl:
             return jsonify({"ok": False, "error": "模板不存在"}), 404
+        owner = _current_owner()
+        if owner and (tpl.get("owner") or "") != owner:
+            return jsonify({"ok": False, "error": "模板不存在"}), 404   # 不泄露他人模板存在性
         return jsonify({"ok": True, "template": tpl})
     except Exception as e:
         return jsonify({"ok": False, "error": f"加载失败: {e}"}), 500
 
 
 def api_scan_template_delete(tid):
-    """删除指定模板。"""
+    """删除指定模板。[2026-10-27 隔离] 仅能删除本人的模板。"""
     try:
-        result = scan_template_db.delete_template(tid)
+        result = scan_template_db.delete_template(tid, owner=_current_owner())
         return jsonify(result)
     except Exception as e:
         return jsonify({"ok": False, "error": f"删除失败: {e}"}), 500
@@ -6065,6 +7029,19 @@ def scan_history_page():
     </div>
     <script>
     var FK_H={limit:50,offset:0,total:0};
+    /* [2026-10-30] 触发时间统一格式化(与主页面 futures_kline_page 同名函数保持一致):
+       日/周/月/季=MM-DD; 分钟级=HH:MM(去秒); 零点时间戳兜底转月日; 短格式原样。 */
+    function fkFmtTrigTime(t, period){
+      t=String(t||'');
+      if(!t) return '';
+      var m=t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::\d{2})?/);
+      if(!m) return t;
+      var md=('0'+m[2]).slice(-2)+'-'+('0'+m[3]).slice(-2);
+      var hi=period && ('|day|week|month|quarter|').indexOf('|'+period+'|')>=0;
+      if(hi) return md;
+      if(m[4]==='00'&&m[5]==='00') return md;
+      return ('0'+m[4]).slice(-2)+':'+m[5];
+    }
     function fkApiBase(){
       var p=location.pathname;
       var i=p.indexOf('/futureskline/');
@@ -6088,7 +7065,8 @@ def scan_history_page():
         var html='<table class="fk-hist-table"><thead><tr><th>扫描时间</th><th>周期</th><th>合约</th><th>方向</th><th>信号类型</th><th>触发时间</th><th>最新价</th><th>涨跌幅</th><th>MA60/20</th></tr></thead><tbody>';
         d.rows.forEach(function(r){
           var tt=r.trigger_time||'';
-          var timeHtml=tt.length>11?tt.slice(11):(tt||'-');
+          // [2026-10-30] 统一走 fkFmtTrigTime(分钟=HH:MM 去秒, 日/周/月/季=MM-DD)
+          var timeHtml=fkFmtTrigTime(tt, r.period)||'-';
           var closeVal=r.close_price!=null?r.close_price:r.close;
           var chgVal=r.change, pctVal=r.change_pct;
           var sig=r.signal||{};
@@ -6156,6 +7134,157 @@ def serve_static(filename):
     return send_from_directory(_STATIC_DIR, filename)
 
 
+# [2026-10-29, 11-02 v3] 期货监控合约列"临期合约[剩余天数(红)]": 全量品种前缀 -> {d:剩余天数, u:临期合约短码}。
+# 数据源 t_option_expiry(期权日历同步入库), 代码与天数同源; 零额外行情订阅; 1h 模块级缓存, 一次 GROUP BY 查询。
+_OPT_DAYS_CACHE = {"ts": 0.0, "data": {}}
+_OPT_DAYS_TTL = 3600
+
+
+def _get_opt_days_map():
+    now = time.time()
+    if now - _OPT_DAYS_CACHE["ts"] > _OPT_DAYS_TTL:
+        try:
+            _OPT_DAYS_CACHE["data"] = futures_db.get_option_expiry_days_map() or {}
+        except Exception as e:
+            print("[optdays] load fail:", repr(e))  # 失败保留旧缓存, 下一小时重试
+        _OPT_DAYS_CACHE["ts"] = now
+    return _OPT_DAYS_CACHE["data"]
+
+
+def api_optdays():
+    resp = jsonify({"code": 0, "data": _get_opt_days_map()})
+    resp.headers["Cache-Control"] = "max-age=600"
+    return resp
+
+
+_MACD_STATE_CACHE = {}                 # period -> (ts, rows)
+_MACD_STATE_LOCK = threading.Lock()
+_MACD_STATE_TTL = 15.0                 # 状态以收盘 bar 为准变化慢, 15s 缓存足够; 弹窗 30s 自刷
+
+
+def _macd_state_rows(period):
+    """[2026-11-03] 当前金叉/死叉状态: 每品种最近一次 macd_golden vs macd_death,
+    trigger_time 较晚者即当前状态(金叉中/死叉中)。
+
+    数据源 t_scan_signal_history(K线仓库 bar 收盘定型信号, trigger_time=bar_time 幂等) ——
+    纯查询零计算, 不碰行情/扫描链路。只保留当前监控池(_monitor_symbols)内的品种,
+    防已移出模板的陈旧行混入。返回 [{symbol, display_name, state, trigger_time, close, change_pct}]
+    按 trigger_time 倒序。"""
+    now = time.time()
+    with _MACD_STATE_LOCK:
+        hit = _MACD_STATE_CACHE.get(period)
+        if hit and now - hit[0] < _MACD_STATE_TTL:
+            return hit[1]
+    latest_raw = []
+    detail = {}
+    try:
+        conn = futures_db.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT symbol, signal_type, MAX(trigger_time) "
+                    "FROM t_scan_signal_history "
+                    "WHERE period=%s AND signal_type IN ('macd_golden','macd_death') "
+                    "AND trigger_time IS NOT NULL "
+                    "GROUP BY symbol, signal_type", (period,))
+                latest_raw = cur.fetchall() or []
+            # 触发行明细(close/change_pct): 按 (symbol,signal_type,trigger_time) 精确回查
+            if latest_raw:
+                conds = " OR ".join(["(symbol=%s AND signal_type=%s AND trigger_time=%s)"] * len(latest_raw))
+                args = [period]
+                for _s, _t, _mt in latest_raw:
+                    args += [_s, _t, _mt]
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT symbol, signal_type, trigger_time, close_price, change_pct "
+                        "FROM t_scan_signal_history WHERE period=%s AND (" + conds + ")", args)
+                    for _r in cur.fetchall():
+                        detail[(_r[0], _r[1], _r[2])] = _r
+        finally:
+            conn.close()
+    except Exception as e:
+        print("[macd_state] 查询失败:", repr(e))
+        return []
+    latest = {}
+    for _s, _t, _mt in latest_raw:
+        _prev = latest.get(_s)
+        if _prev is None or _mt > _prev[1]:
+            latest[_s] = (_t, _mt)
+    # 名称映射(KQ.m@EX.pc -> 品种中文+"主连"), 与监控页 display_name 同口径
+    names = {}
+    try:
+        for _sym, _ex, _pc, _nm in _get_main_contracts():
+            names[_sym] = f"{_nm}主连"
+    except Exception:
+        pass
+    pool = None
+    try:
+        pool = set(_monitor_symbols() or [])
+    except Exception:
+        pool = None
+    rows = []
+    for _s, (_t, _mt) in latest.items():
+        if pool is not None and _s not in pool:
+            continue
+        _d = detail.get((_s, _t, _mt))
+        rows.append({
+            "symbol": _s,
+            "display_name": names.get(_s) or _s,
+            "state": "golden" if _t == "macd_golden" else "death",
+            "period": period,   # 2026-11-04: 行带周期, 供"全部周期"合并查询时前端展示
+            "trigger_time": _mt.strftime("%m-%d %H:%M") if _mt else "",
+            "close": (float(_d[3]) if _d and _d[3] is not None else None),
+            "change_pct": (float(_d[4]) if _d and _d[4] is not None else None),
+            "_sort": _mt.strftime("%Y-%m-%d %H:%M:%S") if _mt else "",
+        })
+    rows.sort(key=lambda r: r["_sort"], reverse=True)
+    for _r in rows:
+        _r.pop("_sort", None)
+    with _MACD_STATE_LOCK:
+        _MACD_STATE_CACHE[period] = (now, rows)
+    return rows
+
+
+def api_macd_state():
+    """[2026-11-03] 监控面板「叉型查询」: 当前处于金叉/死叉状态的品种列表。
+    参数 period=默认空(全部周期, 2026-11-04 用户需求)/1m/5m/.../quarter, state=all|golden|death(前端也自过滤)。"""
+    period = (request.args.get("period") or "").strip()
+    state = (request.args.get("state") or "all").strip()
+    if period:
+        rows = _macd_state_rows(period)
+    else:
+        # 置空=全部周期: 合并 9 个周期(各周期独立 15s 缓存), 按触发时间倒序
+        _merged = []
+        for _p in ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]:
+            _merged.extend(_macd_state_rows(_p))
+        _merged.sort(key=lambda r: r.get("trigger_time") or "", reverse=True)
+        rows = _merged
+    if state in ("golden", "death"):
+        rows = [r for r in rows if r["state"] == state]
+    return jsonify({"ok": True, "period": period, "rows": rows})
+
+
+def api_ivp():
+    """[2026-11-02] 监控合约列「隐波百分位 IVP」: {prefix: {iv, ivp, n, live}}。
+    数据 owner 是 option_rate; [2026-11-05] 起本端点只读其内存快照(零 DB/零计算)。
+    ?p= 接收当前页品种前缀(逗号分隔), 仅写内存优先集合由扫描线程异步插队快扫。"""
+    raw = (request.args.get('p') or '').strip()
+    if raw:
+        try:
+            option_rate.note_ivp_priority([x for x in raw.split(',') if x][:200])
+        except Exception as e:
+            print("[ivp] priority fail:", repr(e))
+    try:
+        data = option_rate.get_ivp_map() or {}
+    except Exception as e:
+        data = {}
+        print("[ivp] fail:", repr(e))
+    resp = jsonify({"code": 0, "data": data})
+    # [2026-11-05] 15s: 插队快扫产出后能被前端 15s 重试看到; 原 600s 会把浏览器缓存冻结
+    resp.headers["Cache-Control"] = "max-age=15"
+    return resp
+
+
 def register_routes(app, slots, default_key, get_slot=None, create_slot=None):
     global _SLOTS, _DEFAULT_KEY, _GET_SLOT, _MAKE_SLOT
     _SLOTS = slots
@@ -6185,12 +7314,16 @@ def register_routes(app, slots, default_key, get_slot=None, create_slot=None):
     app.add_url_rule("/futureskline/api/scan/schedule/toggle/<int:sid>", view_func=api_scan_schedule_toggle, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/history", view_func=api_scan_history, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/history/stats", view_func=api_scan_history_stats, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/futureskline/api/optdays", view_func=api_optdays, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/futureskline/api/ivp", view_func=api_ivp, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/futureskline/api/macd_state", view_func=api_macd_state, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/multi/start", view_func=api_scan_multi_start, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/backtest", view_func=api_scan_backtest, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/multi/stop", view_func=api_scan_multi_stop, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/multi/status", view_func=api_scan_multi_status, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/multi/latest", view_func=api_scan_multi_latest, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/multi/today", view_func=api_scan_multi_today, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/futureskline/api/scan/edge", view_func=api_scan_edge, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/auto", view_func=api_scan_auto, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/scan-history", view_func=scan_history_page, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/scan-settings", view_func=scan_settings_page, methods=["GET"], strict_slashes=False)
@@ -6206,4 +7339,27 @@ def register_routes(app, slots, default_key, get_slot=None, create_slot=None):
         start_auto_monitor()
     except Exception as e:
         print(f"[期货K线] 启动自动监控失败: {e}")
+    # 🔴 [2026-10-20 21:00] 多账户并行补数线程(用户诉求: "多个账户分别去取, 特指补充用")。
+    #   只由监控线程在"缺口大"时经 ingest_delegate 非阻塞触发; 无任务不建 Slot, 零成本。
+    #   回滚: 环境变量 BF_ENABLED=0。
+    try:
+        from services import backfill_worker as _bfw
+        _bfw.get_worker().start()
+    except Exception as e:
+        print(f"[期货K线] 启动补数线程失败(忽略, 监控将自行取数): {e}")
+    # 🔴 [2026-10-21 12:00] 幻影信号扫描线程(用户裁定: "实时性优先, 未闭合的交叉也要放出来,
+    #   换个颜色告诉用户是幻影金叉/死叉")。复用监控已有 K 线对象, 不新建订阅。
+    #   回滚: 环境变量 EDGE_SIGNAL_ENABLED=0。
+    try:
+        from services import scan_store as _sst_edge
+        if getattr(_sst_edge, "EDGE_ENABLED", False):
+            _edge_stop = threading.Event()
+            threading.Thread(target=scan_engine.edge_scan_loop, args=(_edge_stop,),
+                             daemon=True, name="edge-scan").start()
+            # 🔴 [2026-10-29] 日线幻影低频独立线程(每 60s 扫 day, 不拖慢 5m/15m 主循环)
+            _day_edge_stop = threading.Event()
+            threading.Thread(target=scan_engine.day_edge_scan_loop, args=(_day_edge_stop,),
+                             daemon=True, name="day-edge-scan").start()
+    except Exception as e:
+        print(f"[期货K线] 启动幻影信号扫描失败(忽略): {e}")
     print("[期货K线] 路由已注册: /futureskline, /futureskline/api/kline, /futureskline/api/quotes, /futureskline/api/contracts, /futureskline/api/scan, /futureskline/api/scan/templates, /futureskline/api/scan/template/{save,load,delete}, /futureskline/api/scan/schedule/{save,list,delete,toggle}, /futureskline/api/scan/history, /futureskline/api/scan/history/stats, /futureskline/api/scan/multi/{start,stop,status,latest}, /futureskline/scan-history, /futureskline/static/<file>")

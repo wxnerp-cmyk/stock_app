@@ -5,12 +5,82 @@
 表: t_futures_expiry (期货到期), t_option_expiry (期权行权), t_product_info (品种名称)
 """
 import pymysql
+import ssl as _ssl
 import datetime
 import os
 import queue
 import threading
 import time
 import configparser
+
+# 🔴 [2026-10-28] TLS 上下文全局缓存(修"期货监控首屏 4~11s"):
+#   pymysql 每条新连接都会 _create_ssl_ctx -> ssl.create_default_context() +
+#   load_default_certs(), Windows 上要加载整个系统证书库 —— 实测单次 ~170ms 且为
+#   纯 Python 持 GIL。连接池(16)不够用时每次溢出借还都新建 TLS 连接, py-spy 实测
+#   全进程 ~23% 采样烧在 _load_windows_store_certs, 所有请求线程被卡成碎片。
+#   同参数的 SSLContext 全进程只建一次(SLLContext.wrap_socket 线程安全, 官方允许共享),
+#   PREFERRED 语义不变(建出的 ctx 参数与原路径完全一致), 建连开销降到毫秒级。
+_orig_create_ssl_ctx = pymysql.connections.Connection._create_ssl_ctx
+_SSL_CTX_CACHE = {}
+# 🔴 必须用 RLock: _cached_create_ssl_ctx 持锁调 _orig_create_ssl_ctx -> 内部
+#   create_default_context -> load_default_certs -> _cached_load_default_certs
+#   会在【同一线程】再次抢这把锁; 普通 Lock 直接自死锁(启动挂死, 2026-10-28 实锤,
+#   与 _PRELOAD_LOCK 当年的坑同源)。
+_SSL_CTX_LOCK = threading.RLock()
+_DEF_CERTS = {}
+
+
+def _cached_create_ssl_ctx(self, sslp):
+    try:
+        if isinstance(sslp, _ssl.SSLContext):
+            return sslp
+        key = (sslp.get("ca"), sslp.get("capath"),
+               sslp.get("check_hostname"), str(sslp.get("verify_mode")))
+    except Exception:
+        return _orig_create_ssl_ctx(self, sslp)
+    with _SSL_CTX_LOCK:
+        ctx = _SSL_CTX_CACHE.get(key)
+        if ctx is None:
+            ctx = _orig_create_ssl_ctx(self, sslp)
+            _SSL_CTX_CACHE[key] = ctx
+        return ctx
+
+
+pymysql.connections.Connection._create_ssl_ctx = _cached_create_ssl_ctx
+
+# 🔴 [2026-10-28] 第二层: ssl.SSLContext.load_default_certs 进程级缓存。
+#   除 MySQL 外, tx 兜底(urllib)、东财(requests)、天勤(websockets) 每条新 TLS 连接
+#   也都会 load_default_certs -> _load_windows_store_certs 加载整个 Windows 证书库,
+#   单次 ~170ms 纯 Python 持 GIL; 盘中 tx 轮询 1~3 次/s 直接烧掉约 1/4 个核,
+#   是"盘中点击期货监控 4~10s 才出数据"的另一半根因(py-spy 实测占全进程 12~23% 采样)。
+#   首次加载后缓存 DER 证书列表, 后续新连接用 cadata 拼接注入(毫秒级)。
+#   只影响"系统默认证书库"路径; 显式传 cafile/capath/cadata 的调用不受影响。
+#   回滚: 删除本段 monkey-patch 即恢复原行为。
+def _cached_load_default_certs(self, purpose=_ssl.Purpose.SERVER_AUTH,
+                               cafile=None, capath=None, cadata=None):
+    if cafile or capath or cadata:
+        return _orig_load_default_certs(self, purpose, cafile, capath, cadata)
+    key = getattr(purpose, "name", str(purpose))
+    with _SSL_CTX_LOCK:
+        ders = _DEF_CERTS.get(key)
+        if ders is None:
+            _orig_load_default_certs(self, purpose)
+            try:
+                ders = tuple(self.get_ca_certs(binary_form=True) or [])
+            except Exception:
+                ders = ()
+            _DEF_CERTS[key] = ders
+            return None
+    if not ders:
+        return None
+    try:
+        self.load_verify_locations(cadata=b"".join(ders))
+    except Exception:
+        _orig_load_default_certs(self, purpose)
+
+
+_orig_load_default_certs = _ssl.SSLContext.load_default_certs
+_ssl.SSLContext.load_default_certs = _cached_load_default_certs
 
 # 库配置来源优先级: 1) 环境变量 APP_CONFIG 指向的 config.ini(安装版 launcher 会设);
 #                      2) 脚本同目录 config.ini;  3) 内置默认值(dev 环境走这条)。
@@ -55,13 +125,23 @@ DB_CONFIG = _load_db_config({
     "user": "zhq",
     "password": "zhq1",
     "database": "d_lnx_tqhq",
-    "charset": "utf8mb4"
+    "charset": "utf8mb4",
+    # 🔴 [2026-11-04] 客户端超时三件套: 实测 /api/ivp 请求线程在 pymysql._read_bytes
+    #   永久阻塞(py-spy 实锤, 3 线程卡死) —— MySQL 侧连接被服务端单方面卡死/半开时,
+    #   socket 无超时 = 请求线程永久挂死 + 池连接只漏不还。有超时后死连接 -> 异常 ->
+    #   借用方 except -> 下次 get_connection ping 不过自动丢弃重连, 自愈。
+    "connect_timeout": 10,
+    "read_timeout": 30,
+    "write_timeout": 30,
 })
 
 # ===== 连接池：避免每次查询都新建 TCP 连接(远程 MySQL 握手约 60ms/次) =====
 # 实测未池化时，单次 chain_panel 请求约 4 次 get_connection()，浪费 ~240ms。
 # 池化后连接复用，ping 探活，close() 不再真正断开而是归还池中。
-_POOL = queue.Queue(maxsize=16)
+# 🔴 [2026-10-28] maxsize 16 -> 48: 本进程 ~25+ 线程会并发借用(backfill/slot/edge-scan/
+#   请求线程/optrate/tech...), 超过 16 的部分每次借还都新建+真关 TLS 连接(churn),
+#   配合上面的证书加载问题直接拖垮全局。48 覆盖峰值并发后, 新建只在冷启动发生。
+_POOL = queue.Queue(maxsize=48)
 
 
 class _PooledConnection:
@@ -87,6 +167,16 @@ class _PooledConnection:
 def _return_connection(conn):
     try:
         if getattr(conn, "open", False):
+            try:
+                # 🔴 [2026-10-22] 归还前必须回滚结束事务: pymysql 默认 autocommit=False +
+                #   REPEATABLE READ, 只读请求的 SELECT 会开启事务并持有当刻快照; 不回滚就
+                #   归还, 下一个借用的请求读到的还是旧快照 —— 新提交的行"不可见",
+                #   造成幻影信号/查询结果"闪没几秒又闪回"(2026-10-22 实锤根因)。
+                #   对已 commit 的连接 rollback 是无害空操作; 对漏 commit 的写连接,
+                #   丢弃未提交变更本就是调用方 bug, 不该带病回池。
+                conn.rollback()
+            except Exception:
+                pass
             _POOL.put_nowait(conn)
             return
     except Exception:
@@ -545,6 +635,131 @@ def get_nearest_underlying(prefix):
     return cands[0][2]
 
 
+def get_option_expiry_days_map():
+    """一次性返回 {期货品种前缀: {'d': 临期期权剩余天数, 'u': 临期标的期货短码}}，
+    如 {'SHFE.ag': {'d': 12, 'u': 'ag2612'}, 'DCE.m': {'d': 5, 'u': 'm2611'}, ...}。
+    数据源 t_option_expiry(期权日历同步入库)。按 underlying 去掉尾部数字得到品种前缀
+    (SHFE.ag2508 -> SHFE.ag / CZCE.UR508 -> CZCE.UR)，每个前缀取最近行权日(>=今天)那条期权：
+    d=该行权日剩余天数, u=该期权标的期货短码(DCE.m2611 -> m2611)。
+    代码与天数取自同一条期权记录 -> 同源可对比(页面校验"代码月份 vs 天数"是否吻合)。
+    供期货监控合约列"临期合约[剩余天数]"显示：一次全量查询 + 上层模块缓存，零额外行情订阅。
+    SSE./SZSE. 的 ETF/指数期权标的(SSE.000300 去数字后仅剩 'SSE.')自动跳过。"""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT underlying, MIN(exercise_date) FROM t_option_expiry "
+                "WHERE exercise_date >= CURDATE() GROUP BY underlying"
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    today = datetime.date.today()
+    best = {}
+    for u, ex in rows:
+        i = len(u) - 1
+        while i >= 0 and u[i].isdigit():
+            i -= 1
+        pre = u[:i + 1]
+        # 前缀须形如 "交易所.品种字母"(尾部为字母); 过滤指数/ETF标的(SSE. )与异常
+        if not pre or pre.endswith(".") or not pre[-1].isalpha():
+            continue
+        ds = ex.strftime("%Y-%m-%d") if hasattr(ex, "strftime") else str(ex)[:10]
+        try:
+            days = (datetime.date.fromisoformat(ds) - today).days
+        except Exception:
+            continue
+        short = u.split(".", 1)[1] if "." in u else u   # DCE.m2611 -> m2611
+        info = best.get(pre)
+        if info is None or days < info["d"]:
+            best[pre] = {"d": days, "u": short}
+    return best
+
+
+# ===================== 平值隐波历史（HIV/IVP 数据基座, 2026-11-02） =====================
+# 用途: 期货监控合约列 sub 的「隐波百分位 IVP」= 当前平值 IV 在过去一年(250交易日)序列中的百分位。
+# 数据来源: option_rate 后台扫描每轮算好的平值 IV(CALL/PUT 平均) -> 每轮 upsert 当日一条,
+# 当日值随扫描自动覆盖为最新(收盘后的最后一次即当日口径); HIV 回填慢进程(盘后)也写这张表。
+_IV_HIST_TABLE_READY = False
+
+
+def ensure_iv_hist_table():
+    """幂等建表 t_option_iv_hist; 模块级标记避免每轮 DDL。"""
+    global _IV_HIST_TABLE_READY
+    if _IV_HIST_TABLE_READY:
+        return
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS t_option_iv_hist ("
+                " id BIGINT AUTO_INCREMENT PRIMARY KEY,"
+                " prefix VARCHAR(16) NOT NULL COMMENT '品种前缀 如 DCE.m',"
+                " day DATE NOT NULL,"
+                " iv DOUBLE NOT NULL COMMENT '平值ATM隐波(小数, CALL/PUT平均)',"
+                " update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"
+                " UNIQUE KEY uk_prefix_day (prefix, day)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            )
+        conn.commit()
+        _IV_HIST_TABLE_READY = True
+    finally:
+        conn.close()
+
+
+def upsert_iv_hist(items):
+    """批量写入当日平值 IV: items=[(prefix, 'YYYY-MM-DD', iv), ...]; 同 prefix+day 覆盖。"""
+    if not items:
+        return
+    ensure_iv_hist_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO t_option_iv_hist (prefix, day, iv) VALUES (%s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE iv=VALUES(iv)",
+                items,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_IV_SERIES_CACHE = {'ts': 0.0, 'data': {}}
+_IV_SERIES_LOCK = threading.Lock()
+_IV_SERIES_TTL = 600.0   # [2026-11-04] 进程内缓存 10min: 历史序列日内最多变一次(当日 upsert),
+#                          请求路径不必反复全量拉 1.5 万行 —— 实测盘中 GIL 饱和(103线程/CPU109%)时,
+#                          这笔全站最大单笔读在 app 内被放大到 35~60s+(裸跑 0.23s), 是 /api/ivp
+#                          间歇性挂死的根因(每 300s TTL 过期必撞一次)。
+
+def get_iv_hist_series():
+    """返回 {prefix: [iv, iv, ...]} 按日升序(IVP 排名只需序列不需日期)。
+    [2026-11-04] 进程内缓存 10min(线程安全), 大读移出请求热路径。"""
+    now = time.time()
+    with _IV_SERIES_LOCK:
+        if now - _IV_SERIES_CACHE['ts'] < _IV_SERIES_TTL:
+            return _IV_SERIES_CACHE['data']
+    ensure_iv_hist_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT prefix, day, iv FROM t_option_iv_hist ORDER BY prefix, day"
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    out = {}
+    for pre, _d, iv in rows:
+        try:
+            out.setdefault(pre, []).append(float(iv))
+        except (TypeError, ValueError):
+            continue
+    with _IV_SERIES_LOCK:
+        _IV_SERIES_CACHE.update({'ts': now, 'data': out})
+    return out
+
+
 def get_exchange_default_underlying(exchange):
     """按交易所代码返回该交易所下最近行权日的期权标的 underlying。
     优先选行权日≥今天且最近的；没有未到期则选已到期中最晚的。"""
@@ -668,6 +883,11 @@ PROD_NAME.update({
     "CFFEX.IH": "上证50股指", "CFFEX.IM": "中证1000股指",
     "CFFEX.T": "10年期国债", "CFFEX.TF": "5年期国债",
     "CFFEX.TS": "2年期国债", "CFFEX.TL": "30年期国债",
+    # 2026-10-22 补充: 实际监控池在用、但名称字典与 t_product_info 均缺失的品种
+    #   (实测 t_kline_coverage/t_scan_signal_history 中查不到中文名的全部 5 个)。
+    #   官方名取自 t_futures_expiry.product_name(剥尾随月份), 胶合板用官方全称(非"胶板"简写)。
+    "CZCE.JR": "粳稻", "CZCE.RI": "早稻", "CZCE.RS": "菜籽",
+    "DCE.bb": "胶合板", "INE.ec": "欧线集运",
 })
 
 # 品种中文名 DB 映射缓存(来自 t_product_info, 覆盖全市场期货/期权品种, 含 PROD_NAME 未列者)
@@ -675,7 +895,10 @@ _PROD_NAME_DB = None
 
 
 def _load_prod_name_db():
-    """从 t_product_info 加载 交易所.品种字母 -> 中文名, 进程内缓存一次。DB 不可用时回退空字典。"""
+    """从 t_product_info 加载 交易所.品种字母 -> 中文名, 进程内缓存一次。
+    另从 t_futures_expiry 取清洗后的品种名做【缺口兜底】: 覆盖 t_product_info 缺失的品种
+    (如 胶合板/欧线集运/稻谷类), 使监控池新增任何品种都自动获得中文名, 无需手工维护字典。
+    DB 不可用时回退空字典。"""
     global _PROD_NAME_DB
     if _PROD_NAME_DB is not None:
         return _PROD_NAME_DB
@@ -688,6 +911,22 @@ def _load_prod_name_db():
                 for e, p, n in cur.fetchall():
                     if e and p and n:
                         d[f"{e}.{p}"] = n
+                # [2026-10-22] 缺口兜底: t_futures_expiry 按 (exchange, product_code) 去重,
+                # 剥掉 product_name 尾随月份数字, 仅填补 t_product_info 未覆盖者。
+                try:
+                    cur.execute(
+                        "SELECT DISTINCT exchange, product_code, product_name "
+                        "FROM t_futures_expiry WHERE product_name IS NOT NULL AND product_name <> ''")
+                    import re as _re
+                    for e, p, raw in cur.fetchall():
+                        key = f"{e}.{p}"
+                        if key in d or not (e and p and raw):
+                            continue
+                        _clean = _re.sub(r"\d+$", "", raw or "")
+                        if _clean and _clean != p:
+                            d[key] = _clean
+                except Exception:
+                    pass
         finally:
             conn.close()
     except Exception as _e:
@@ -729,12 +968,22 @@ def _prod_letters(code):
 
 def option_underlying_name(underlying):
     """期权标的代码 -> 中文可读名(让人好阅读).
-    SHFE.cu2608 -> 沪铜2608; CZCE.AP510 -> 苹果510; SSE.000300 -> 沪深300股指; SSE.510050 -> 50ETF。
-    命中不到时回退原代码。"""
+    SHFE.cu2608 -> 沪铜2608; CZCE.AP510 -> 苹果510; SSE.000300 -> 沪深300股指; SSE.510050 -> 50ETF;
+    KQ.m@DCE.m -> 豆粕主连 [2026-11-02] 主连分支: 分钟线实时信号 real_symbol 就是主连码,
+    旧版不认识 KQ.m@ 形态 -> 监控列表回退显示裸码(KQ.m@DCE.bb)。命中不到时回退原代码。"""
     if not underlying:
         return underlying
     if underlying in PROD_NAME:                 # 股指标的(键为完整代码如 SSE.000300)
         return PROD_NAME[underlying]
+    # [2026-11-02] 主连码(KQ.m@EXCH.prod): 内置 PROD_NAME/品种映射出中文名 + "主连"
+    if underlying.startswith("KQ.m@") and "@" in underlying[3:]:
+        try:
+            ex, pc = underlying.split("@", 1)[1].split(".", 1)
+            nm = _prod_name_lookup(ex, pc)
+            if nm:
+                return nm + "主连"
+        except Exception:
+            pass
     if "." not in underlying:
         return underlying
     ex, code = underlying.split(".", 1)
@@ -765,6 +1014,36 @@ def option_symbol_display(symbol, und_name=None):
         if nm:
             return nm + code[len(letters):]
     return symbol
+
+
+def symbol_display_name(symbol, real_symbol=None):
+    """合约代码 -> 中文可读名(主连: 产品名+主连+当前月份; 月份合约: 产品名+月份)。
+    与 scan_engine._symbol_display_name 同口径, 但置于本模块以便 scan_store 等无循环依赖地复用
+    (scan_store 不能直接 import scan_engine)。real_symbol 为主连底层真实合约(含月份), 取不到则主连不带月份。"""
+    try:
+        if symbol and symbol.startswith("KQ.m@") and "@" in symbol and "." in symbol:
+            rest = symbol.split("@", 1)[1]  # CZCE.MA
+            ex, pc = rest.split(".", 1)
+            nm = _prod_name_lookup(ex, pc)
+            base = (nm + "主连") if nm else (rest + "主连")
+            rs = real_symbol or ""
+            tail = ""
+            if rs and "." in rs:
+                code = rs.split(".")[-1]
+                if code.startswith(pc):
+                    tail = code[len(pc):]
+                else:
+                    tail = "".join(ch for ch in code if ch.isdigit())
+            return base + (tail or "")
+        name = option_underlying_name(real_symbol) if real_symbol else None
+        if name and name != real_symbol:
+            return name
+        name = option_underlying_name(symbol)
+        if name and name != symbol:
+            return name
+    except Exception:
+        pass
+    return real_symbol or symbol
 
 
 def _prod_key(exchange, underlying):

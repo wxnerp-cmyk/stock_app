@@ -51,6 +51,22 @@ KLINE_STORE_ENABLED = _env_flag("KLINE_STORE_ENABLED", "1")
 # 置 0 可一键回退旧行为(排错用)。
 KLINE_ROLL_REFRESH_ENABLED = _env_flag("KLINE_ROLL_REFRESH_ENABLED", "1")
 
+# ================================================================ 补数移交(2026-10-20)
+# 🔴 [2026-10-20 21:00] 用户诉求原话:
+#   "补充完了, 然后才会触发监控... 是不是一直循环去补充? 应该两边同时进行,
+#    然后补充发现有重复的, 就不补充, 意味着监控已经补进去了"。
+#   病灶: 停机重启后 anchor 判定 need_backfill -> 本线程对【全部标的】全量 ingest,
+#         一拍被拖到几分钟, 监控判定整段堵在后面(用户实锤: "补充完了才会触发监控")。
+#   改法: 缺口标的数 >= HANDOFF_MIN 时, 把取数【整体移交】多账户补数线程
+#         (services/backfill_worker.py, 非阻塞), 本拍直接进 judge ——
+#         补数线程按账户并行填仓库, 监控线程每拍照常判定, 两边同时进行。
+#   重复不去重: ingest 本身是增量语义(只写 > coverage.max_time)+ upsert ON DUPLICATE,
+#         多账户/多轮补同一标的零副作用("发现有重复的就不补充")。
+#   回滚: HANDOFF_ENABLED=0 -> 一切照旧(本线程全量 ingest)。
+HANDOFF_ENABLED = _env_flag("HANDOFF_ENABLED", "1")
+# 移交阈值: 未完结标的少于此值就在本线程顺手 ingest(移交也有线程切换开销, 小批量不划算)
+HANDOFF_MIN = int(os.environ.get("HANDOFF_MIN", "12") or 12)
+
 # 原子周期映射: 【只有 1m/5m/day 需要向天勤订阅】, 其余全部由原子周期本地派生。
 # 🔴 [2026-10-19 派生制重构, 依据 tmp/probe_derive_v3.py 实测 100% 逐根一致]
 #   5m  -> 15m/30m/60m  天勤分桶规则 = 自然时钟向下取整(休市自然断桶, 末桶不足也成柱)
@@ -91,6 +107,53 @@ INGEST_WAIT_SEC = 15.0
 MIN_BARS = 45        # MACD(12,26,9) 种子纪律: <45 根必为种子垃圾(PVC 假金叉教训), 不出信号
 WIN = 300            # 读窗根数(与实时扫描 count=300 同键, 覆盖 MA60+lookback30=90)
 WIN_DERIVED = 1500   # 周/月/季派生时读日线的根数(月线过 45 门槛需日线 >=945 根)
+
+# ================================================================ [PM] 临时埋点
+# 🔴 TEMPORARY INSTRUMENTATION — 2026-10-20 埋点, 跑完【必须全部删除】
+#    用途: 定位期货监控 4 分钟延迟真凶(缓存未命中? 还是 GIL 抢占?)
+#    配套: t_ai_tmp_todo id=1 的 cleanup 字段写明了拆法; 清理后请删除本整块。
+#    开关: 环境变量 PM_PROBE=0 可运行时关闭(默认开)。
+PM_PROBE = str(os.environ.get("PM_PROBE", "1")).strip().lower() not in (
+    "0", "false", "no", "off")
+
+
+def _pm(tag, **kw):
+    """[PM] 埋点输出(单行, 便于 grep / 事后统计)。flush=True 保证立刻落盘。"""
+    if not PM_PROBE:
+        return
+    try:
+        parts = " ".join("%s=%s" % (k, v) for k, v in kw.items())
+        print("[PM] %s %s" % (tag, parts), flush=True)
+    except Exception:
+        pass
+
+
+def _pm_cache_state(slot, symbol, duration, count):
+    """[PM] 判断 slot 的 kline 对象缓存是否已存在该 key(命中 vs 新建)。
+
+    🔴 2026-10-20 修正(首版埋点的 bug): 只查 (symbol, ...) 会【永远 miss】——
+       ingest 传进来的是连续合约(KQ.m@DCE.i), 而 AccountSlot.request_kline_obj
+       实际缓存的 key 是 _resolve_symbol 之后的【真实合约】(DCE.i2701)。
+       故这里两个 key 都查, 并且另读 _kline_cache 实际规模, 便于判断
+       "是真没命中" 还是 "我查错了 key"。
+    """
+    if not PM_PROBE:
+        return None
+    try:
+        client = getattr(slot, "client", None)
+        cache = getattr(slot, "_kline_cache", None)
+        if cache is None:
+            return "no_attr"
+        n_all = len(cache)
+        if (symbol, duration, count, None) in cache:
+            return "hit_cont"
+        # 连续合约缓存里存的是真实合约 -> 扫一遍看有没有同 duration+count 的
+        for (s, d, c, e) in cache.keys():
+            if d == duration and c == count and e is None:
+                return "hit_real"
+        return "miss(n=%d)" % n_all
+    except Exception as e:
+        return "err:%s" % str(e)[:40]
 
 _stats = {"judged": 0, "ingested": 0, "skipped_dup": 0, "skipped_short": 0,
           "errors": 0, "last_error": None}
@@ -170,6 +233,598 @@ def _closed_cutoff(period, now=None):
     return now
 
 
+# ================================================================ 完结短路
+# [2026-10-20 用户裁定] "本轮扫表发现每个品种都有最后一根 -> 标记该时间段已完结;
+#  下一周期若简介表显示已完结且未开盘 -> 完全不用检测, 否则才补根数。"
+#
+# 🔴 为什么这不是"已有的增量去重"的同义词(两者省的是不同的钱):
+#   增量去重(ingest 里的 cov.max_time 比对)只省【写库】;
+#   本模块省的是【取数链路】本身(_fetch_kline_df 读天勤内存序列 + df.copy/to_datetime
+#   + get_roll + get_coverage), 也就是"取数前短路 vs 取数后丢弃"。
+#   实锤(2026-10-20 tmp/probe_完整短路_2026_10_20.py): 87 只 x 9 周期按 PERIOD_INTERVAL
+#   约 3062 次取数/分钟, 单次 get_roll 12.5ms + get_coverage 3ms + load_window 11.5ms
+#   + 3600 根 DF 构造 1.4ms, 而真正需要落库的只有 5m 每分钟 5 根 + day 一天 1 根。
+COMPLETE_SHORTCUT_ENABLED = _env_flag("KLINE_COMPLETE_SHORTCUT", "1")
+
+# 🔴 [2026-10-20 用户裁定] 后台监控周期【剔除 1m】。
+#   1m 是唯一无法从 5m 派生的独立对象(每只主连多占 1 个 K 线对象, 87 只 = 多 87 个,
+#   174 -> 261), 且它比 5m 更细, 对"分钟级金叉/死叉"没有任何增量信息(信号都由
+#   5m 及以上周期派生判定)。2026-10-19 派生制重构只在【补扫】侧排除了 1m,
+#   实时侧仍按模板并集起(模板勾了就起) -> 页面显示 9 周期、1m 仍在实时落库,
+#   实锤 2026-10-20 09:46: coverage 1m 111 只 / 今日已落 4270 根 79 只。
+#   本裁定: 后台全查 = 除 1m 外的 8 周期全集, 【与模板勾选无关】。
+COMPLETE_NO_PERIODS = {"1m"}
+
+# 盘次边界(与 scan_engine 保持一致的口径: 日盘 09:00-15:00 / 夜盘 21:00-次日 02:30)。
+# 只用于"分钟族完结上界"的封顶 —— 收盘后真实最后一根是 14:55/02:25, 而自然时钟
+# cutoff 会一直推进到 15:55/03:25, 若不封顶则 max_time 永远追不上 cutoff, 完结永不成立。
+_DAY_SESSION = ((9, 0), (15, 0))
+_NIGHT_SESSION = ((21, 0), (2, 30))
+
+
+def _session_last_bar_time(period, now=None):
+    """分钟族"本盘次最后一根已收盘 bar"的 bar_time 上界(封顶用)。返回 None = 不封顶。
+
+    日盘最后一根 = 15:00 退一个周期(5m -> 14:55); 夜盘 = 次日 02:30 退一个周期(-> 02:25)。
+    休市时段(15:00-21:00 / 02:30-09:00)也返回对应上一盘次的末根 —— 那样"收盘后完结"
+    才能真正成立(否则退化成每拍空转, 等于本模块白做)。
+    """
+    now = now or _bj_now()
+    secs = DUR.get(period)
+    if not secs:
+        return None
+    hm = now.hour * 60 + now.minute
+    day_s = _DAY_SESSION[0][0] * 60 + _DAY_SESSION[0][1]
+    day_e = _DAY_SESSION[1][0] * 60 + _DAY_SESSION[1][1]
+    ngt_s = _NIGHT_SESSION[0][0] * 60 + _NIGHT_SESSION[0][1]
+    ngt_e = _NIGHT_SESSION[1][0] * 60 + _NIGHT_SESSION[1][1]
+    one = _dt.timedelta(seconds=secs)
+    if day_s <= hm < day_e:                      # 日盘进行中 -> 封 14:55
+        return _dt.datetime.combine(now.date(), _dt.time(*_DAY_SESSION[1])) - one
+    if hm >= ngt_s:                               # 夜盘前段(21:00-24:00) -> 封次日 02:25
+        nd = now.date() + _dt.timedelta(days=1)
+        return _dt.datetime.combine(nd, _dt.time(*_NIGHT_SESSION[1])) - one
+    if hm < ngt_e:                                # 夜盘后段(00:00-02:30) -> 封当日 02:25
+        return _dt.datetime.combine(now.date(), _dt.time(*_NIGHT_SESSION[1])) - one
+    if hm < day_s:                                # 02:30-09:00 夜盘后休市 -> 封当日 02:25
+        return _dt.datetime.combine(now.date(), _dt.time(*_NIGHT_SESSION[1])) - one
+    # 15:00-21:00 日盘后休市 -> 封当日 14:55(当日日盘末根)
+    return _dt.datetime.combine(now.date(), _dt.time(*_DAY_SESSION[1])) - one
+
+
+def _is_trading_minute(dt):
+    """判断 naive 北京时间 dt 是否处于【任何品种】交易时段(夜盘跨午夜归属次日交易日)。
+
+    休盘窗口(并集口径, 中金所 13:00 开盘不计入休盘):
+      - 02:30-09:00 夜盘后休市
+      - 10:15-10:30 小节休
+      - 11:30-13:00 午休(中金所 13:00 开, 故 13:00-13:30 仍视为交易, 不为休盘)
+      - 15:00-21:00 日盘后-夜盘前休市
+      - 周末: 周六(除 00:00-02:30 周五夜盘 spillover)、周日(除 21:00-24:00 周日夜盘)
+    注: 分品种夜盘收盘(23:00/01:00)不计入通用休盘 —— 那段时间仍有部分品种在交易,
+        全局口径下保持活跃以喂食这些品种(停止品种多抓一次无害, 且 02:30 后整体静默)。
+    """
+    d = dt.date()
+    t = dt.hour * 60 + dt.minute
+    wd = dt.weekday()  # Mon=0..Sun=6
+    # 00:00-02:30: 仅当前一天有夜盘才交易(spillover); 周六无夜盘 -> 周日该段不交易
+    if 0 <= t < 150:
+        prev_wd = (d - _dt.timedelta(days=1)).weekday()
+        return prev_wd != 5   # 前一天不是周六 -> 有夜盘 -> spillover 交易
+    # 日盘主时段 + 小节休/午休(仅工作日)
+    if wd <= 4:
+        if 540 <= t < 900:                      # 09:00-15:00
+            if 615 <= t < 630:                   # 10:15-10:30 小节休
+                return False
+            if 690 <= t < 780:                   # 11:30-13:00 午休(13:00-13:30 留给中金所)
+                return False
+            return True
+        if 1260 <= t <= 1440:                    # 21:00-24:00 夜盘开盘
+            return True
+    # 周日 21:00-24:00 夜盘(归属周一交易日, 物理今日交易)
+    if wd == 6 and 1260 <= t <= 1440:
+        return True
+    return False
+
+
+def _trading_cutoff(period, now=None):
+    """分钟族"最后一根已收盘 bar"上界, 但【剔除休盘空档】(10:15-10:30 / 11:30-13:00 /
+    15:00-21:00 / 02:30-09:00 / 周末) —— 否则自然时钟 _closed_cutoff 会把休盘分钟算成
+    "该有的 bar", 导致午休/小节休期间永久判未完结、无法进入静默。
+
+    与自然时钟 _closed_cutoff 同口径, 只是候选 bar 的【起点】落在休盘内则跳过(那根不存在)。
+    """
+    now = now or _bj_now()
+    if period not in DUR:
+        return _closed_cutoff(period, now=now)
+    secs = DUR[period]
+    boundary = int(now.timestamp()) // secs * secs
+    cand = datetime.fromtimestamp(boundary, TZ8).replace(tzinfo=None) - _dt.timedelta(seconds=secs)
+    # 向后退, 跳过起点落在休盘的 bar(该 bar 不存在)
+    for _ in range(20000):
+        start = cand - _dt.timedelta(seconds=secs)
+        if _is_trading_minute(start):
+            return cand
+        cand = start
+    return cand
+
+
+def complete_upper_bound(period, now=None):
+    """该周期"数据已完结"的上界 bar_time: min(剔除休盘的 cutoff, 盘次末根封顶)。
+
+    - day/week/month/quarter: 直接用 _closed_cutoff(已自带 15:00 / 周五15:00 / 期初边界);
+    - 分钟族: min(剔除休盘空档的 cutoff, 本盘次末根) —— 后者治"收盘后 cutoff 继续推进
+      导致完结永不成立"(2026-10-20 实锤); 前者治"午休/小节休被自然时钟误判缺 bar 而
+      永不完结、无法静默"(2026-10-22 用户裁定: 静默前按交易时段排除休盘, 确认完整才静默)。
+    """
+    now = now or _bj_now()
+    if period not in DUR:
+        return _closed_cutoff(period, now=now)
+    nat = _trading_cutoff(period, now=now)
+    cap = _session_last_bar_time(period, now=now)
+    return min(nat, cap) if cap else nat
+
+
+# ---------------------------------------------------------------- 末根 drain 缓冲
+# 🔴 [2026-10-22] 收盘后保留窗口: 末根 bar 在收盘瞬间才变为"已收盘"(其 _closed_cutoff
+#   在收盘前永远差一个周期), 若自动监控在收盘瞬间就把周期线程停掉(has_pending_backfill
+#   只看 ingest 完结, 不关心判定), 末根将永远没机会被实时判定, 只能等数小时后 backfill
+#   (实锤: SA/bb 的 14:55 末根 5m 信号拖到 15:05:52 才由 backfill 落库, 期间页面一直
+#   误报"虚惊")。故收盘后 grace 分钟内, 自动监控应【保留】该周期线程(它走
+#   idle-skip-ingest 模式, 只判定不取数, 把末根判掉即无事可做)。
+GRACE_AFTER_CLOSE_MIN = float(os.environ.get("SCAN_GRACE_AFTER_CLOSE_MIN", "15"))
+
+
+def _session_close_grace(period, now=None, grace_min=None):
+    """距最近一个盘次收盘是否仍在 grace 缓冲期内。
+
+    返回 True = 刚收盘不久, 调用方(自动监控 _auto_tick)应保留周期线程继续 drain 末根判定。
+    对所有周期通用: 盘次数据完结点都是 15:00(日盘收盘) / 02:30(夜盘收盘), 末根在收盘
+    瞬间才变为"已收盘", 若线程在收盘瞬间被停则末根永远没机会被实时判定。
+    """
+    now = now or _bj_now()
+    grace_min = grace_min if grace_min is not None else GRACE_AFTER_CLOSE_MIN
+    gd = _dt.timedelta(minutes=grace_min)
+    # 候选收盘时刻: 日盘 15:00 / 夜盘 02:30(归属次日交易日, 物理今日 02:30) /
+    # 昨日夜盘 02:30(今日 00:00-02:30 段的上一个收盘)。
+    cands = [
+        _dt.datetime.combine(now.date(), _dt.time(15, 0)),
+        _dt.datetime.combine(now.date(), _dt.time(2, 30)),
+        _dt.datetime.combine(now.date() - _dt.timedelta(days=1), _dt.time(2, 30)),
+    ]
+    for c in cands:
+        if c <= now <= c + gd:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- coverage 全表快照
+# 🔴 绝不逐只 get_coverage: 实锤单次 3.4ms x 3062 次/分钟 = 纯浪费。全表查一次
+# (实测 111 行 ~9ms, TTL 内复用 0ms) 建内存 dict, 供所有周期所有标的共用。
+_SNAP_LOCK = threading.Lock()
+_SNAP_CACHE = {"at": 0.0, "rows": None, "key": None}
+_SNAP_TTL = 3.0        # 秒; 与 INGEST 的 3s 去重同量级, 不影响任何判定节奏
+_SNAP_MAX_ROWS = 20000  # 防御: 异常膨胀时直接放弃缓存(调用方回退全量取数)
+
+
+def coverage_snapshot(period=None, force=False):
+    """一次全表查询 -> {(symbol, period): row} 内存快照(TTL 内复用)。"""
+    from services import kline_store as ks
+    key = period or "*"
+    now = time.time()
+    if not force:
+        with _SNAP_LOCK:
+            if (_SNAP_CACHE["key"] == key and _SNAP_CACHE["rows"] is not None
+                    and now - _SNAP_CACHE["at"] < _SNAP_TTL):
+                return _SNAP_CACHE["rows"]
+    try:
+        rows = ks.list_coverage(period=period)
+    except Exception as e:
+        _set_error(f"coverage_snapshot: {e}")
+        with _SNAP_LOCK:
+            _SNAP_CACHE.update({"at": now, "rows": None, "key": key})
+        return None
+    if not rows or len(rows) > _SNAP_MAX_ROWS:
+        return None
+    out = {}
+    for r in rows:
+        out[(r.get("symbol"), r.get("period"))] = r
+    with _SNAP_LOCK:
+        _SNAP_CACHE.update({"at": now, "rows": out, "key": key})
+    return out
+
+
+def is_period_complete(symbol, period, snap=None, now=None, upper=None):
+    """该标的该周期在仓库里是否已【完结】(最后一根已收盘 bar >= 完结上界)。
+
+    口径要点:
+      * 比的是**源周期**的 coverage 行(coverage 以 atomic=src 落库, 派生周期不单列);
+      * 上界用 complete_upper_bound(盘次感知), 不用裸 _closed_cutoff;
+      * gap_flag=1 一律判"未完结" —— 完结标记只用于跳过【取数】, 不能盖住空洞
+        (坑3: 天勤偶发漏推一根时, 若只写不校验就会成永久缺口);
+      * 快照缺失(查库失败)时返回 False = 保守取数, 不因优化丢数据。
+    """
+    if not COMPLETE_SHORTCUT_ENABLED:
+        return False
+    src = SRC_OF.get(period, period)
+    if snap is None:
+        snap = coverage_snapshot(period=src)
+    if not snap:
+        return False
+    row = snap.get((symbol, src))
+    if not row or row.get("gap_flag"):
+        return False
+    mt = row.get("max_time") or row.get("last_closed_time")
+    if mt is None:
+        return False
+    ub = upper if upper is not None else complete_upper_bound(period, now=now)
+    if ub is None:
+        return False
+    try:
+        return pd.Timestamp(mt) >= pd.Timestamp(ub)
+    except Exception:
+        return False
+
+
+def incomplete_symbols(symbols, period, now=None, upper=None):
+    """返回"尚未完结"的标的子集(供调用方只对缺口走取数)。空列表 = 整拍可跳过。"""
+    src = SRC_OF.get(period, period)
+    ub = upper if upper is not None else complete_upper_bound(period, now=now)
+    snap = coverage_snapshot(period=src)
+    if not snap:
+        return list(symbols or [])      # 查不到快照 -> 不敢短路, 全量取数
+    out = []
+    for sym in (symbols or []):
+        try:
+            if not is_period_complete(sym, period, snap=snap, upper=ub):
+                out.append(sym)
+        except Exception:
+            out.append(sym)
+    return out
+
+
+def has_pending_backfill(symbols, period, now=None):
+    """本周期是否还有【未完结】的标的(即有需要补根数的)。
+
+    🔴 [2026-10-20 17:40 用户纠正后的口径] "未开盘就不用补" 的前提是
+    【上一盘已完结】。只要还有标的未完结(停机/漏收/跨盘), 休市期也必须补 ——
+    否则像 day 周期那样(独立源, 84 只停在 10-19)永远补不上。
+
+    返回 True = 有需要补的; False = 全部完结(休市期可整拍跳过)。
+    """
+    try:
+        syms = list(symbols or [])
+        if not syms:
+            return False
+        pend = incomplete_symbols(syms, period, now=now)
+        return bool(pend)
+    except Exception:
+        return True     # 判断不了 -> 保守认为需要补(宁多补不漏补)
+
+
+def complete_stats(symbols, period, now=None, upper=None):
+    """调试/状态用: {"total", "complete", "incomplete", "upper", "snap"}。"""
+    src = SRC_OF.get(period, period)
+    ub = upper if upper is not None else complete_upper_bound(period, now=now)
+    snap = coverage_snapshot(period=src)
+    tot = len(symbols or [])
+    if not snap:
+        return {"total": tot, "complete": 0, "incomplete": tot, "upper": str(ub), "snap": False}
+    k = 0
+    for sym in (symbols or []):
+        try:
+            if is_period_complete(sym, period, snap=snap, upper=ub):
+                k += 1
+        except Exception:
+            pass
+    return {"total": tot, "complete": k, "incomplete": tot - k, "upper": str(ub), "snap": True}
+
+
+# ---------------------------------------------------------------- 换月独立巡检
+# 🔴 坑2(2026-10-20): roll 换月检测原本长在 ingest_closed_bars 里, 一旦"完结即跳过取数"
+#   生效, ingest 不再执行 -> 主力换月永久漏检, 仓库停在旧合约口径, MACD 全程 EMA 递推
+#   会把骑线 bar 的交叉挤错位(10-16 乙二醇 60m 死叉错位实锤)。故拆成独立低频巡检。
+ROLL_SCAN_INTERVAL = 300.0      # 秒(5 分钟); 换月检测无需高频
+ROLL_SCAN_MAX_SYMBOLS = 30      # 单轮最多巡检多少标的(其余下轮)
+_ROLL_LAST = {"at": 0.0}
+_ROLL_LOCK = threading.Lock()
+
+
+def roll_scan_due(now=None):
+    """是否到了该跑换月巡检的时候(独立于取数短路)。"""
+    t = (now if now is not None else time.time())
+    return (t - _ROLL_LAST["at"]) >= ROLL_SCAN_INTERVAL
+
+
+def mark_roll_scanned():
+    with _ROLL_LOCK:
+        _ROLL_LAST["at"] = time.time()
+
+
+def roll_scan_once(slot, symbols, now=None):
+    """独立换月巡检: real 变化则 purge 该 (symbol, atomic) 全部历史。
+
+    🔴 调用方【只传未完结标的】(有缺口=本就要取数, 巡检顺带, 不额外增加取数),
+       换月一旦发生 -> 该标的必然有数据缺口 -> 必然出现在未完结集合里 -> 必被检到(不漏检)。
+    返回 {"checked": n, "rolled": [sym...]}; 任何异常都不影响实时判定主链路。
+    """
+    if slot is None or getattr(slot, "client", None) is None or slot.client.api is None:
+        return {"checked": 0, "rolled": []}
+    out = {"checked": 0, "rolled": []}
+    syms = list(symbols or [])[:ROLL_SCAN_MAX_SYMBOLS]
+    if not syms:
+        return out
+    from services import kline_store as ks
+    from services import futures_kline as fk
+    # 只查源周期(5m/day); 派生周期换月会由其源对象的 purge 连带失效。1m 不查(已剔除)。
+    for sym in syms:
+        for src in ("5m", "day"):
+            try:
+                _df, real = fk._fetch_kline_df(
+                    slot, sym, DUR.get(src, _DAY_DUR), SRC_FETCH_COUNT.get(src, WIN),
+                    deadline_sec=6.0, allow_short_history=True)
+            except Exception as e:
+                _set_error(f"roll_scan {sym}/{src}: {e}")
+                continue
+            if not real:
+                continue
+            out["checked"] += 1
+            try:
+                prev = ks.get_roll(sym, src)
+            except Exception:
+                prev = None
+            if prev and prev != real:
+                try:
+                    ks.purge_symbol_period(sym, src)
+                    _purge_recent_signals(sym)
+                    # 🔴 必须立刻记新主力: 否则下轮 get_roll 仍是旧值 -> 重复 purge 重灌,
+                    # 形成每 5 分钟一轮的全量重灌灾难(与 ingest 内原逻辑同口径)。
+                    ks.set_roll(sym, src, real)
+                    _bump("roll_refresh", 1)
+                    out["rolled"].append(sym)
+                    print(f"[换月巡检] {sym}/{src} 主力 {prev} -> {real}, 已清历史待重灌")
+                except Exception as e:
+                    _set_error(f"roll purge {sym}/{src}: {e}")
+    mark_roll_scanned()
+    return out
+
+
+# ---------------------------------------------------------------- 指标层节流(新增)
+# 🔴 [2026-10-20 用户裁定] calc_incremental 移出 ingest 热路径。
+#
+# 为什么可以移走(全项目实测):
+#   1) 指标表 t_kline_bar_ind 全项目只有【一个】读取方: 本文件 _ind_from_store(:602),
+#      而它读不到/覆盖不足就回退 indicators.compute_all(df) 现算(:1132)——
+#      源码注释明确"即使指标表落后/缺失, 判定也不会失效, 正确性优先于性能"。
+#   2) 两边成本差 1000 倍以上:
+#      - calc_incremental: 读全窗 3638 行 + _compute_ind_frame 全窗重算 = 582~12191ms(生产实测)
+#      - 判定侧现算 compute_all(300 根 pandas ewm) = 亚毫秒级(源码注释 :596 "可接受")
+#   3) 所以"指标表实时性"对判定结果毫无影响, 只影响判定时是读库还是现算。
+#
+# 策略(按用户逻辑"只要开头补完, 运行期就不需要补"):
+#   - 服务启动后的【补齐窗口】内正常补一次(把停机期间的缺口补上);
+#   - 窗口之外一律不补(判定会现算), 缺口自然累积在库里, 下个窗口一次补齐。
+# 旧逻辑保留: 若 IND_RECALC_MODE="always" 或节流被关, 行为与改动前完全一致。
+IND_RECALC_MODE = str(os.environ.get("IND_RECALC_MODE", "boot")).strip().lower()
+IND_RECALC_BOOT_SEC = float(os.environ.get("IND_RECALC_BOOT_SEC", "180") or 180)
+# 进程启动时刻(模块加载时取一次); 补齐窗口 = [启动, 启动+IND_RECALC_BOOT_SEC]
+_BOOT_TS = time.time()
+_IND_RECALC_SKIPPED = {"n": 0}       # 只为埋点/排错统计, 不影响业务
+
+
+def _ind_recalc_due(symbol, period):
+    """本拍是否需要补指标。True=补, False=跳过(判定会现算)。"""
+    if IND_RECALC_MODE in ("always", "1", "true", "on"):
+        return True
+    if IND_RECALC_MODE in ("off", "0", "false", "no", "never"):
+        return False
+    if (time.time() - _BOOT_TS) > IND_RECALC_BOOT_SEC:
+        _IND_RECALC_SKIPPED["n"] += 1
+        return False
+    return True
+
+
+# ---------------------------------------------------------------- 停机锚点(新增)
+# 🔴 [2026-10-20 用户裁定] "我需要的是, 你把这个时间放在预处理表里, 一条数据, 包含产品,
+#   以及每个周期的更新时间, 那么你只需要去预处理表里, 获取到每个产品的最后一次更新时间
+#   与现在对比, 如果紧邻, 那么就是不需要补。"
+#
+# 载体就是 t_kline_coverage(它的粒度天然就是 symbol x period, 且已有两个时间字段):
+#   last_closed_time —— 该产品该周期最后写入的 bar 时间(业务口径的"最后更新时间")
+#   updated_at       —— 该行最后写入时刻(停机期间不会再更新 -> 天然就是"停机锚点")
+# 因此【不需要新建表】, 只需在启动时读一次做"是否紧邻"的判定。
+ANCHOR_MAX_LAG_SEC = float(os.environ.get("ANCHOR_MAX_LAG_SEC", "900") or 900)
+# 紧邻比例阈值: 逐 (产品,周期) 比 last_closed_time, 紧邻占比低于此值 -> 判定"落后太多, 需补"
+ANCHOR_ADJACENT_RATIO = float(os.environ.get("ANCHOR_ADJACENT_RATIO", "0.5") or 0.5)
+# 锚点判定总开关(默认开)。关掉 = 完全不做"是否紧邻"判定(等同改动前)。
+ANCHOR_DISABLE = str(os.environ.get("ANCHOR_DISABLE", "0")).strip().lower() in (
+    "1", "true", "on", "yes")
+# 取所有 coverage 行里最新的 updated_at, 与进程启动时刻比:
+#   差值 > ANCHOR_MAX_LAG_SEC -> 说明服务停过(那一瞬间之后没有进程在写) -> 需要补根数
+#   差值 <=阈值            -> 紧邻(进程一直在跑)     -> 不需要补
+_ANCHOR_STATE = {"checked": False, "lag_sec": None, "need_backfill": None, "at": None}
+
+
+def _read_boot_anchor(now=None):
+    """读 coverage 锚点信息, 判定"上一轮完结时间与本轮是否紧邻"(用户裁定口径)。
+
+    🔴 [2026-10-20 15:55 修正] 判据必须是【逐 (产品, 周期) 比 last_closed_time】,
+       不能用"全表最新 updated_at" —— 实测各周期的 updated_at 更新频率天然不同:
+       15m/30m/60m 的行在服务没跑那些周期时可以 24 小时不更新(实测最新 lag 88063 秒),
+       用它做全局判据会【永远误判成"停过机"】。
+    🔴 [2026-10-20 17:45 二次修正] 比较基准必须是 complete_upper_bound(盘次封顶),
+       不能用 _closed_cutoff(自然时钟) —— 休市期(15:00-21:00)两者差 3 小时:
+         _closed_cutoff(5m, 17:35) = 17:30, 而真实末根是 14:55
+         complete_upper_bound(5m, 17:35) = 14:55  <- 正确
+       用错基准会导致"永远判未完结" -> 永远强制全量取数 -> 与完结短路冲突。
+    正确口径(与完结短路完全一致):
+       对每个 (symbol, period): last_closed_time >= complete_upper_bound(period) -> 紧邻
+    返回 dict: {"checked", "total", "adjacent", "need_backfill", "lag_sec", "anchor_at"}
+    """
+    if _ANCHOR_STATE["checked"]:
+        return dict(_ANCHOR_STATE)
+    now = now or _bj_now()
+    out = {"checked": False, "total": 0, "adjacent": 0, "need_backfill": None,
+           "lag_sec": None, "at": None}
+    try:
+        anc = ks.list_coverage_anchor()
+        rows = anc.get("rows") or []
+        if not rows:
+            out.update(checked=True, need_backfill=True, lag_sec=None)
+        else:
+            # 各周期的完结上界(盘次封顶)只算一次
+            _ubs = {}
+            total = 0
+            adjacent = 0
+            # 🔴 [2026-10-20 17:48 三次修正] 必须【按周期分别算紧邻率】,
+            #   不能混算全表 —— 派生周期(15m/30m/60m)的 coverage 是孤儿行(末根停 10-19),
+            #   它们会把全表紧邻率拉到 24.7%(修复前 0.4%), 造成"永远判需补"。
+            #   按周期分开: 5m 紧邻率接近 100%(已完结), day 紧邻率低(未完结需补) ->
+            #   真正需要补的是 day, 而 5m 不该被牵连。
+            _per_total = {}
+            _per_adj = {}
+            for r in rows:
+                per = r.get("period")
+                bt = r.get("last_closed_time")
+                if per is None or bt is None:
+                    continue
+                total += 1
+                try:
+                    if per not in _ubs:
+                        _ubs[per] = complete_upper_bound(per, now=now)
+                    ok = pd.Timestamp(bt) >= pd.Timestamp(_ubs[per])
+                except Exception:
+                    continue
+                _per_total[per] = _per_total.get(per, 0) + 1
+                if ok:
+                    adjacent += 1
+                    _per_adj[per] = _per_adj.get(per, 0) + 1
+            # 逐周期紧邻率
+            _per_ratio = {}
+            for per, t in _per_total.items():
+                _per_ratio[per] = (_per_adj.get(per, 0) / t) if t else 0.0
+            # 判定: 存在【某个周期】紧邻率低于阈值 -> 该周期需要补 -> 需要补根数
+            need = any(r < ANCHOR_ADJACENT_RATIO for r in _per_ratio.values()) if _per_ratio else True
+            latest_upd = anc.get("latest_updated_at")
+            lag = (now - latest_upd).total_seconds() if latest_upd is not None else None
+            ratio = (adjacent / total) if total else 0.0
+            out.update(checked=True, total=total, adjacent=adjacent,
+                       adjacent_ratio=ratio, per_ratio=_per_ratio,
+                       need_backfill=need, lag_sec=lag, anchor_at=latest_upd)
+    except Exception as e:
+        _set_error(f"read_anchor: {e}")
+        out.update(checked=True, need_backfill=True)
+    _ANCHOR_STATE.update(out)
+    if PM_PROBE:
+        _pm("boot_anchor", total=out.get("total"), adj=out.get("adjacent"),
+            ratio=out.get("adjacent_ratio"), need=int(bool(out.get("need_backfill"))))
+    return dict(out)
+
+
+def anchor_need_backfill(now=None, force=False):
+    """对外: 当前是否需要补根数(停机过/表空/读失败 -> True 保守补)。"""
+    if force:
+        _ANCHOR_STATE["checked"] = False
+    return bool(_read_boot_anchor(now=now).get("need_backfill"))
+
+
+# ---------------------------------------------------------------- 边补边判(G 方案辅助)
+# [2026-10-20 用户裁定] "补一个, 监控一个, 这样不用全等待。"
+#
+# 用途: 在【不触发任何等待】的前提下, 把标的分成"序列已填满(可立即判)"与"未填满(留到下拍)"。
+# 手法: 只读内存里已有的 kline 对象【纯探针】(不新建对象、不调 wait_update),
+#       复刻 _fetch_kline_df 的就绪判据但不进入它的等待循环 ——
+#       已填满的走正常 ingest(那一趟本来就 0.00s, 实测稳态单只 87ms),
+#       未填满的交给轮转预算, 避免每拍都把 85 只等一遍。
+#
+# 🔴 不削弱正确性: 这里只是【分流】, 不是【放行】。
+#    真正能否落库仍由 ingest_closed_bars -> _fetch_kline_df 的原判据决定,
+#    探针判"没填满"的标的照样走等待或下一拍, 一个都不会被跳过。
+INGEST_ROTATE_BUDGET = 12      # 未就绪标的每拍最多处理多少只(轮转, 保证一拍不长尾)
+# 🔴 [2026-10-20 15:55] 分流总开关, 默认 **0(关闭)** —— 自查发现原实现把"已就绪"的
+#   也全量 ingest, 等于没优化还多跑一轮探针(实测 ready=86 batch=87 ms=113763)。
+#   关闭后走回改动前的串行全量逻辑, 行为与 G 方案之前完全一致(便于回滚对比)。
+#   保留代码便于将来重做/对比; 需启用时置环境变量 SCAN_SPLIT_GATE=1。
+SCAN_SPLIT_GATE = str(os.environ.get("SCAN_SPLIT_GATE", "0")).strip().lower() in (
+    "1", "true", "on", "yes")
+_ROT_STATE = {}                # period -> {"i": 轮转游标}
+_PROBE_CACHE = {"at": 0.0, "obj": None}   # 短 TTL 复用探针拿到的 slot 对象
+
+
+def _prod_code(sym):
+    """取品种码: KQ.m@DCE.i -> DCE.i ; DCE.i2701 -> DCE.i ; SHFE.rb2611 -> SHFE.rb
+
+    用于把【连续合约】与【真实合约】对上同一品种(探针按品种码匹配对象, 见 _probe_ready_now)。
+    规则: 取 '@' 后一段(去 KQ.m@ 前缀), 再剥掉末尾的月份数字(3~4 位)。
+    """
+    try:
+        s = str(sym or "")
+        if "@" in s:
+            s = s.split("@", 1)[1]
+        i = len(s)
+        while i > 0 and s[i - 1].isdigit():
+            i -= 1
+        return s[:i] if i > 0 else s
+    except Exception:
+        return str(sym or "")
+
+
+def _probe_ready_now(slot, symbol, period, now=None):
+    """零等待探针: 内存对象此刻是否已满足"可立即落库"的门槛?
+
+    返回 True/False/None(拿不到对象 -> None, 交回正常 ingest 流程)。
+    与 _fetch_kline_df 判据保持一致:
+      len(k) >= count 且 首根有效(cur>=count and head_ok)
+    注意: 只读 len 与首根, 不读 close 全列, 不进任何等待。
+
+    🔴 2026-10-20 修正(首版探针的 bug): 原来用
+       `str(s).endswith(symbol.split(".")[-1])` 匹配对象 ——
+       连续合约 KQ.m@DCE.i 拆出 "i", 而缓存里的真实合约是 "DCE.i2701",
+       "DCE.i2701".endswith("i") 恒为 False -> 永远拿不到对象 -> 恒判未就绪
+       (实测 G 首拍 ready=0, 87 只全被当成"未就绪")。
+       现改为【品种码精确匹配】: KQ.m@DCE.i 与 DCE.i2701 的品种码都是 DCE.i。
+    """
+    try:
+        src = SRC_OF.get(period, period)
+        dur = DUR[src] if src in DUR else _DAY_DUR
+        cnt = SRC_FETCH_COUNT.get(src, WIN)
+        cache = getattr(slot, "_kline_cache", None)
+        if not cache:
+            return None
+        want = _prod_code(symbol)
+        k = None
+        for (s, d, c, e) in cache.keys():
+            if d == dur and c == cnt and e is None and _prod_code(s) == want:
+                k = cache.get((s, d, c, e))
+                break
+        if k is None:
+            return None            # 对象还没建好 -> 交回正常流程(它会去建)
+        n = len(k)
+        if n < cnt:
+            return False           # 未填满
+        try:
+            return float(k["datetime"].iloc[0]) > 0
+        except Exception:
+            return n > 0
+    except Exception:
+        return None
+
+
+def _split_ready(slot, need, period):
+    """把 need 分成 (已就绪, 未就绪/待轮转) 两组。仅当探针可用时才对冲, 否则原样返回。"""
+    ready, wait = [], []
+    for sym in (need or []):
+        r = _probe_ready_now(slot, sym, period)
+        if r is True:
+            ready.append(sym)
+        else:
+            wait.append(sym)
+    # 探针全部拿不到对象(首次启动, 对象还没建) -> 不做分流, 全部走正常流程
+    if not ready and wait and all(_probe_ready_now(slot, s, period) is None for s in wait[:5]):
+        return [], list(need or [])
+    return ready, wait
+
+
 # ---------------------------------------------------------------- 仓库读窗
 def _bars_to_df(bars):
     """仓库 bars(df, index=bar_time 北京时间) -> 判定用 df(与 _fetch_kline_df 同形)。"""
@@ -221,6 +876,15 @@ def _ind_from_store(symbol, period, bars):
         ind_df = ind_df.reindex(bars.index)   # 只取与判定窗口对齐的行
         if ind_df["dif"].notna().sum() < max(10, int(min(n, ks.MACD_SEED_MIN) * 0.6)):
             return None        # 覆盖不足 -> 回退现算
+        # 🔴 [2026-10-21 16:20 jd 14:45 金叉漏报实锤] 指标表【尾部】缺失也必须回退:
+        #   calc_incremental 运行期节流(2026-10-20 裁定) -> 指标表停在启动补齐窗口的末根
+        #   (实锤: jd 5m 指标停摆 14:35, bar 已到 14:55) -> reindex 后新桶全 NaN ->
+        #   detect_macd_cross 跳过 None -> 新交叉完全不可见。原覆盖率检查只防"整表空",
+        #   防不了"部分缺失拿旧指标判新 bar"。判定窗口尾部 5 根内 dif/dea 有 NaN 一律
+        #   回退现算(亚毫秒级, 与库值逐位一致), 宁可多算不可漏判。
+        _tail_chk = ind_df[["dif", "dea"]].tail(5)
+        if _tail_chk.isna().any().any():
+            return None
         ind = {}
         for key, col in ks.IND_KEY2COL.items():
             if col in ind_df.columns:
@@ -231,7 +895,7 @@ def _ind_from_store(symbol, period, bars):
         return None
 
 
-def _derive_from_intraday(src_bars, period, count):
+def _derive_from_intraday(src_bars, period, count, now=None, drop_unfinished=True):
     """由 5m 仓库派生 15m/30m/60m(自然时钟向下取整, 与天勤分桶规则完全一致)。
 
     🔴 规则来源: tmp/probe_bucket_rule.py 实证反推 + tmp/probe_derive_v3.py 逐根对账。
@@ -242,6 +906,17 @@ def _derive_from_intraday(src_bars, period, count):
          - 标签是桶起点而非首根 bar(60m 下午标签 13:00, 其首根 5m 是 13:30)。
        聚合: open=first / high=max / low=min / close=last / volume=sum。
     输入 src_bars: df(index=bar_time 北京时间), 含 open/high/low/close/volume。
+
+    🔴 [2026-10-21] now 参数 + 丢弃【当前未完成桶】(残缺桶防线):
+       桶起点+dur > now 的桶还在进行中, 源序列里只有部分 5m(如 09:29 时桶 09:15
+       只有 09:15/09:20 两根) -> 残缺桶被当完整 bar 判定, 造成:
+         ① 提前出信号(实锤 09:29:24 落库 15m 09:15 信号, 而该桶 09:30 才收盘);
+         ② 收盘后同一根 bar 再判一次 -> 信号"复活"(09:30:39 又落库一条 15m 09:15)。
+       与"末桶不足 dur 也成柱"不冲突: 那是【收盘后】的真实末桶(结束时间已过, 保留)。
+       历史回放(判过去 bar)时 now=当前时间, 过去桶一律保留, 行为不变。
+       🔴 [2026-10-21 11:50] drop_unfinished=False: 【幻影信号】专用 ——
+          保留成型中的桶, 用于"未闭合即报"(用户裁定: 实时性优先)。
+          正式信号链路必须保持 True(否则会提前误判未闭合桶)。
     """
     secs = DUR.get(period)
     if not secs:
@@ -255,6 +930,14 @@ def _derive_from_intraday(src_bars, period, count):
     df = df.set_index("_bt")
     agg_map = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
     agg = df.resample(pd.Timedelta(seconds=secs)).agg(agg_map).dropna(subset=["close"])
+    # 🔴 [2026-10-21] 丢掉还在进行中的桶(桶起点+dur > now); 幻影链路传 False 保留
+    if drop_unfinished:
+        _now = now if now is not None else _bj_now()
+        try:
+            _now_naive = pd.Timestamp(_now).tz_localize(None) if pd.Timestamp(_now).tzinfo else pd.Timestamp(_now)
+        except Exception:
+            _now_naive = pd.Timestamp(_now)
+        agg = agg[agg.index + pd.Timedelta(seconds=secs) <= _now_naive]
     agg = agg.tail(count)
     agg.index.name = "bar_time"        # _bars_to_df 依赖该索引名(取仓库窗口时索引即 bar_time)
     return agg
@@ -313,7 +996,21 @@ def load_window(symbol, period, cutoff=None, win=None):
     if bars is None or bars.empty:
         return None
     # 只保留已收盘 bar: 成型中 bar 绝不参与判定(仓库里可能残留建库时的成型柱)
-    bars = bars[bars.index <= pd.Timestamp(cutoff)]
+    # 🔴 [2026-10-21] 派生周期额外按【源周期】的已收盘上界收紧(残缺桶根因):
+    #   调用方传进来的 cutoff 常常是"当前时刻"(seed 补扫 end=_now), 用标签比较
+    #   `bars.index <= cutoff` 会把【成型中】的源 bar(5m 标签 09:25, 09:30 才收盘)
+    #   也算进来 -> 派生出的 15m 桶 09:15 凑满 3 根, 却在 09:30 收盘前被判定
+    #   (实锤 09:29:24 落库 15m 09:15 信号; 收盘后 09:30:39 又判一次 -> 信号复活)。
+    #   这里按源周期(5m)的已收盘上界再卡一道: 成型中的源 bar 一律不参与派生。
+    _cut = pd.Timestamp(cutoff)
+    if period in DERIVED and SRC_OF.get(period) not in (None, period):
+        try:
+            _src_cut = pd.Timestamp(_closed_cutoff(SRC_OF[period]))
+            if _src_cut < _cut:
+                _cut = _src_cut
+        except Exception:
+            pass
+    bars = bars[bars.index <= _cut]
     if bars.empty:
         return None
     if period in DERIVED:
@@ -376,21 +1073,44 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
         cutoff = _closed_cutoff(src)
     if count_override is None and not _ingest_guard_take(symbol, src):
         return 0
+    _count = count_override if count_override else SRC_FETCH_COUNT.get(src, WIN)
+    _dur = DUR[src] if src in DUR else _DAY_DUR
+    # [PM] 埋点: 缓存命中判定 + 分段计时(临时, 跑完删)
+    # _pm_ms 用【累计偏移量】记录每段净耗时(相邻两段相减), 避免反复 time.time() 干扰。
+    _pm_t0 = time.time() if PM_PROBE else 0.0
+    _pm_ms = {"fetch": 0, "prep": 0, "rollchk": 0, "upsert": 0, "refresh": 0, "calc": 0}
+    _pm_cache = _pm_cache_state(slot, symbol, _dur, _count) if PM_PROBE else None
     try:
         from services import futures_kline as fk
-        _count = count_override if count_override else SRC_FETCH_COUNT.get(src, WIN)
-        _dur = DUR[src] if src in DUR else _DAY_DUR
+        # 🔴 [2026-10-21 16:20 jd 14:45 金叉漏报实锤] ingest 取数必须 allow_unfinished=True:
+        #   天勤进行中末根 datetime=0 -> 修复前 _kline_ready 永不就绪 -> 收盘瞬间取数失败,
+        #   新定稿 bar 拖数十秒~数分钟才入库(实锤: jd 5m 14:45 桶 14:50 收盘, 14:51:03 才入库;
+        #   14:50 桶拖 295s)。入库延迟恰好错过 take=1 的判定机会窗口(每桶只在自己作末根的
+        #   5 分钟内被判), 之后 judged 已推进 -> 信号永久丢失。
+        #   放行后: 进行中根(datetime=0, _bt=1970)由下方增量过滤 d['_bt'] > last 自然挡掉,
+        #   只多写入刚定稿的真 bar -> 收盘瞬间即可入库, 判定拍当拍就能判到。
         df, real = fk._fetch_kline_df(slot, symbol, _dur, _count,
-                                      deadline_sec=INGEST_WAIT_SEC, allow_short_history=True)
+                                      deadline_sec=INGEST_WAIT_SEC, allow_short_history=True,
+                                      allow_unfinished=True)
     except Exception as e:
         _set_error(f"fetch {symbol}/{period}: {e}")
+        if PM_PROBE:
+            _pm("ingest_err", sym=symbol, per=period, src=src, err=str(e)[:60],
+                ms=int((time.time() - _pm_t0) * 1000))
         return 0
+    if PM_PROBE:      # [PM] 段1: 天勤取数(_fetch_kline_df 内部含就绪轮询)
+        _pm_ms["fetch"] = int((time.time() - _pm_t0) * 1000)
     if df is None or df.empty:
+        if PM_PROBE:
+            _pm("ingest_none", sym=symbol, per=period, src=src, cache=_pm_cache,
+                fetch=_pm_ms["fetch"], ms=int((time.time() - _pm_t0) * 1000))
         return 0
     try:
         d = df.copy()
         d["_bt"] = pd.to_datetime(d["datetime"].astype("int64"), unit="ns") + _dt.timedelta(hours=8)
         d = d[d["_bt"] <= pd.Timestamp(cutoff)]        # 只留已收盘
+        if PM_PROBE:      # [PM] 段2: DataFrame 预处理(copy + 时间戳 + cutoff 过滤)
+            _pm_ms["prep"] = int((time.time() - _pm_t0) * 1000)
         if d.empty:
             return 0
         atomic = src
@@ -420,6 +1140,8 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
                     _set_error(f"roll refresh {symbol}/{period}: {_pe}")
                     return 0
                 full_reload = True
+        if PM_PROBE:      # [PM] 段3: 换月检测 + 增量过滤(get_roll + get_coverage)
+            _pm_ms["rollchk"] = int((time.time() - _pm_t0) * 1000)
         if not full_reload:
             # 只写比库里更新的(增量, 幂等)
             try:
@@ -430,6 +1152,12 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
             if last:
                 d = d[d["_bt"] > pd.Timestamp(last)]
                 if d.empty:
+                    if PM_PROBE:      # [PM] 埋点: 取到了但无新 bar(最常见路径) —— 跑完删
+                        _pm("ingest_nochange", sym=symbol, per=period, src=src,
+                            cache=_pm_cache, last=str(last)[5:19],
+                            fetch=_pm_ms["fetch"], prep=_pm_ms["prep"],
+                            rollchk=_pm_ms["rollchk"],
+                            ms=int((time.time() - _pm_t0) * 1000))
                     return 0
         rows = []
         for i in range(len(d)):
@@ -445,7 +1173,12 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
             })
         if not rows:
             return 0
+        # 🔴 [PM] klen = 本次取回的 bar 总行数(df 全长, 不是新增的 rows)。
+        #    _fetch_kline_df 只返回 (df, real), 天勤对象 k 不在本作用域, 故用 len(df)。
+        klen = len(df) if PM_PROBE else 0
         ks.upsert_bars(symbol, atomic, rows)
+        if PM_PROBE:      # [PM] 段4: upsert_bars 写库
+            _pm_ms["upsert"] = int((time.time() - _pm_t0) * 1000)
         # 🔴 2026-10-15 修复(性能 P0): 写完 bar 必须刷新 coverage。
         # coverage.max_time 是"增量过滤"的唯一依据(见上 cov/max_time -> d['_bt'] > last)。
         # 此前实时 ingest 链路从不调 refresh_coverage(只在 tmp/backfill_*.py 离线脚本与
@@ -459,11 +1192,21 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
             ks.refresh_coverage(symbol, atomic)
         except Exception as _ce:
             _set_error(f"coverage {symbol}/{period}: {_ce}")
+        # 🔴 [PM] 埋点: refresh_coverage 单独计时(临时, 跑完删)
+        if PM_PROBE:
+            _pm_ms["refresh"] = int((time.time() - _pm_t0) * 1000)
         # 指标层补算(仓库 MACD 是审计/对账用; 判定侧自己按读窗重算, 不依赖此表)。
         # 2026-10-15: 改用 calc_incremental(幂等, 只写"表中缺失"的行)。
         # 原先调 recompute_forward —— 它每轮都对全部 ~800 根重算并 upsert 全部行,
         # 420 组合热路径上是纯浪费; 两者口径逐位一致(都取全窗 compute_all)。
-        ks.calc_incremental(symbol, atomic)
+        # 🔴 [2026-10-20 用户裁定] 加节流: 只在"启动后补齐窗口"内补, 运行期跳过
+        # (判定侧读不到指标表会自动回退 compute_all 现算, 亚毫秒级, 结果一致)。
+        # 回滚: 置环境变量 IND_RECALC_MODE=always 即恢复改动前的每拍补算行为。
+        if _ind_recalc_due(symbol, atomic):
+            ks.calc_incremental(symbol, atomic)
+        # 🔴 [PM] 埋点: calc_incremental 单独计时(临时, 跑完删)
+        if PM_PROBE:
+            _pm_ms["calc"] = int((time.time() - _pm_t0) * 1000)
         # 换月跟踪: 重灌成功才记录主力名(失败时 roll 不更新 -> 下次继续触发重刷)
         if KLINE_ROLL_REFRESH_ENABLED and real:
             try:
@@ -471,13 +1214,41 @@ def ingest_closed_bars(slot, symbol, period, cutoff=None, count_override=None):
             except Exception:
                 pass
         _bump("ingested", len(rows))
+        if PM_PROBE:      # [PM] 埋点: 成功落库 + 分段明细 —— 跑完删
+            _pm("ingest_ok", sym=symbol, per=period, src=src, cache=_pm_cache,
+                rows=len(rows), roll=int(full_reload),
+                len=klen, fetch=_pm_ms["fetch"], prep=_pm_ms["prep"],
+                rollchk=_pm_ms["rollchk"], upsert=_pm_ms["upsert"],
+                refresh=_pm_ms["refresh"], calc=_pm_ms["calc"],
+                ms=int((time.time() - _pm_t0) * 1000))
         return len(rows)
     except Exception as e:
         _set_error(f"ingest {symbol}/{period}: {e}")
         return 0
 
 
-def backfill_intraday_tail(slot, symbols, periods, count_override=None):
+def _kline_obj_ready(slot, symbol, period):
+    """该标的该周期是否【已有可用的 kline 对象】(已在缓存里)。
+
+    供尾盘补齐做预检: 没有对象就跳过, 绝不新建 —— 新建对象 = 空对象 = 白等 15 秒
+    + 顶爆会话对象预算。判据复用 _probe_ready_now(它只读 slot._kline_cache, 零等待)。
+
+    返回 True/False; 探针无法判断时返回 False(保守跳过, 不冒险新建)。
+    """
+    try:
+        r = _probe_ready_now(slot, symbol, period)
+        # _probe_ready_now 语义:
+        #   True  = 对象在缓存里且已填满(>=count) -> 可以补
+        #   False = 对象在缓存里但【没填满】      -> 可以试(数据可能正在来), 但多半要等
+        #   None  = 【对象不存在】                -> 必须跳过(新建 = 空对象 = 白等 15 秒)
+        if r is None:
+            return False        # 对象不存在 -> 跳过, 不新建
+        return True             # 对象在(填满或未满) -> 允许试一次
+    except Exception:
+        return False
+
+
+def backfill_intraday_tail(slot, symbols, periods, count_override=None, with_detail=False):
     """收盘后尾盘补齐(2026-10-15 修复, 实锤 60/60 品种 1m 全停在 14:55):
     天勤对不活跃合约的日内 kline 对象(在盘中创建)尾盘那几根 bar(14:56~14:59)未及时固化,
     首次收盘 ingest 漏掉 -> 监控尾盘信号整体缺失。用"不同 count 强制新建 kline 对象"
@@ -486,20 +1257,52 @@ def backfill_intraday_tail(slot, symbols, periods, count_override=None):
 
     仅作用于日内周期(1m/5m/15m/30m/60m); day/week/month/quarter 不走此路径。
     count_override 默认 WIN+20(新键), 顺序处理 + 小憩, 避免一次性瞬时对象过多冲击订阅。
+
+    🔴 [2026-10-20 用户要求] with_detail=True 时返回 (总根数, {period: 根数}),
+       供调用方打印"补了多久/各周期补了多少"的时间记录(可复盘)。
+
+    🔴 [2026-10-20 17:05 关键修复] 尾盘补齐【不新建对象】了。
+       原实现每次用 count_override=320 -> count 是天勤缓存键的一部分 -> 每只都新建
+       kline 对象 -> 新对象里没有数据 -> 就绪判据永不满足 -> 每只干等
+       INGEST_WAIT_SEC(15s) -> 一轮 87 只 x 4 周期 = 87 分钟, 而 _maybe_backfill_tail
+       每 20 分钟触发一次, 永远追不上; 且 348 个新对象顶爆会话预算(420),
+       实锤 GIL 被占 -> /api/scan 响应 66 秒, 页面信号停在 11:43。
+       现在: count_override 不再传 -> 复用【实时已在用的】对象(同一个 count 键),
+       数据已在内存里, 立即就绪, 补齐变成"读已就绪的对象"而不是"新建并干等"。
+       新建对象的能力保留在 count_override 显式传入时(仅用于确实需要绕开陈旧对象的场景)。
     """
     intraday = [p for p in (periods or []) if p in DUR]
     if not intraday or not symbols:
-        return 0
-    _count = count_override or (WIN + 20)
+        return (0, {}) if with_detail else 0
+    # 🔴 关键: 不传 count_override -> 复用实时链路的同一 count 键(数据已在内存, 立即就绪)
+    _count = count_override
     _total = 0
+    _detail = {}
     for period in intraday:
         cutoff = _closed_cutoff(period)
+        _p_n = 0
         for sym in symbols:
+            # 🔴🔴 [2026-10-20 17:30 关键修复] 【只补"对象已就绪"的标的】
+            #   实锤根因: _get_kline_obj 会先试真实合约(新 key)再回退连续合约(又一个新 key),
+            #   两者都不在 slot._kline_cache 时就【新建两个 kline 对象】, 而新对象里没有数据
+            #   -> 就绪判据(cur>=count and head_ok)永不满足 -> 每只干等 INGEST_WAIT_SEC(15s)
+            #   -> 一轮 87 只 x 4 周期 = 87 分钟, 且新建 348 个对象顶爆会话预算(420)
+            #   -> GIL 被占, /api/scan 响应 66 秒, 页面信号停在 11:43。
+            #   现在: 补齐前先看【该标的是否已有可用的 kline 对象】, 没有就跳过(不新建、不等待)。
+            #   语义: 尾盘补齐的用途是"把【已存在的对象】里晚固化的尾盘 bar 补进仓库",
+            #         而不是"给没有对象的标的凭空造一个" —— 后者由实时监控链路负责。
+            if not _kline_obj_ready(slot, sym, period):
+                continue
             try:
-                _total += ingest_closed_bars(slot, sym, period, cutoff=cutoff, count_override=_count)
+                _p_n += ingest_closed_bars(slot, sym, period, cutoff=cutoff, count_override=_count)
             except Exception:
                 pass
             time.sleep(0.05)   # 批间小憩, 降瞬时订阅压力
+        if _p_n:
+            _detail[period] = _p_n
+        _total += _p_n
+    if with_detail:
+        return _total, _detail
     return _total
 
 
@@ -561,7 +1364,22 @@ def _resolve_rules(symbol, rules, symbol_rules):
             cand = _sr
         if cand:
             return cand
-    return rules
+    if rules:
+        return rules
+    # 🔴 [2026-10-21 16:20 jd 14:45 金叉漏报实锤] 回放/复判路径(rules=None)的规则源统一:
+    #   judge_closed(复判) / _judge_at(补扫逐根回放) 的 rules 形参为 None 时, 原来直接返回
+    #   None -> _rules_for_pinned_bar(None) = 空规则集 -> 回放一个信号都判不出(静默);
+    #   或调用方误用 DEFAULT_RULES(trend_mode="match") -> "下降趋势中的金叉"被旧口径滤掉
+    #   (与实时 trend 口径不一致, 2026-10-21 上午 edge_scan_loop 同族问题的最后一处残留)。
+    #   统一回退到监控规则源(与实时判定同一份), 保证"实时报得出的, 回放也报得出"。
+    try:
+        from services import futures_kline as fk
+        _mr = fk._monitor_rules()
+        if _mr:
+            return _mr
+    except Exception:
+        pass
+    return rules or []
 
 
 def _template_tags(symbol, symbol_rules, symbol_tpl):
@@ -648,6 +1466,33 @@ def _rules_for_take_window(rules, take_bars, n_bars):
     return out
 
 
+def _boll_dirs_row(closes, n=20, k=2):
+    """本周期 BOLL 三轨方向(末根 vs 前一根): 1=上行 -1=下行 0=持平; 算不出返回 None。
+
+    [2026-10-27] 与 scan_engine._boll_dirs 同口径 —— 期货监控列表"BOLL方向"列,
+    用户裁定按【本时间范围】(行周期)计算; 随 signal_json 落库/内存累积自动带到行上。"""
+    try:
+        closes = list(closes)
+        if len(closes) < n + 2:
+            return None
+        bu, bm, bl = indicators.boll(closes, n, k)
+
+        def _d(series):
+            vals = [v for v in series[-3:] if v is not None]
+            try:
+                a, b = float(vals[-1]), float(vals[-2])
+            except Exception:
+                return 0
+            if a > b:
+                return 1
+            if a < b:
+                return -1
+            return 0
+        return {"u": _d(bu), "m": _d(bm), "l": _d(bl)}
+    except Exception:
+        return None
+
+
 def _stamp_signals(signals, df, bars, period):
     """给每个信号打上【它自己所在 bar】的时间(不是扫描时刻, 也不是末根时间)。
 
@@ -662,6 +1507,12 @@ def _stamp_signals(signals, df, bars, period):
     #   扫描历史弹窗里"最新价 vs MA"不同根 -> 配色错。
     row_ma60 = _ma_at(closes, n - 1, 60)
     row_ma20 = _ma_at(closes, n - 1, 20)
+    # [2026-10-27] 本周期 BOLL 三轨方向(行级末根口径, 与 ma60/ma20 同根), 随信号落库/累积
+    _bd = _boll_dirs_row(closes)
+    for s in signals:
+        s["boll_u_dir"] = (_bd["u"] if _bd else None)
+        s["boll_m_dir"] = (_bd["m"] if _bd else None)
+        s["boll_l_dir"] = (_bd["l"] if _bd else None)
     for s in signals:
         i = s.get("idx")
         if i is None or not (0 <= i < n):
@@ -676,6 +1527,19 @@ def _stamp_signals(signals, df, bars, period):
     return signals
 
 
+def _empty_judge_result(symbol):
+    """"已判定但无信号"的空结果(2026-10-20 21:00, 见 judge_closed docstring)。
+
+    字段与有信号结果保持同构(signals 为空), 让 scan_period_from_store 的
+     judged 推进/去重/分组逻辑无需任何特例分支。
+    """
+    return {
+        "symbol": symbol, "real_symbol": symbol, "display_name": symbol,
+        "close": None, "change": None, "change_pct": None,
+        "ma60": None, "ma20": None, "signals": [],
+    }
+
+
 def judge_closed(symbol, period, slot=None, rules=None, cutoff=None,
                  only_bar_time=None, symbol_rules=None, symbol_tpl=None):
     """判定该周期【最近 N 根已收盘 bar】上的信号(N = 设置里的「取值根数」)。
@@ -684,6 +1548,13 @@ def judge_closed(symbol, period, slot=None, rules=None, cutoff=None,
                           每个信号归属自己那一根的 bar_time;
     only_bar_time 有值 -> pin 模式: 只判定该时刻那一根(补扫逐根回放用)。
 
+    🔴 [2026-10-20 21:00] 返回值语义收紧(为"中间 bar 缺口检测"铺路):
+       有信号   -> {..., "signals": [..]}          (同旧行为)
+       无信号   -> {..., "signals": []}            (旧: None) —— 空结果也是"已判定",
+                   让调用方把 judged 推进到该 bar, 否则无信号标的每拍重复判同一根,
+                   且批量落库后"跳过了哪些中间 bar"根本无从发现;
+       判定异常 / 窗口不足 MIN_BARS -> None         (旧行为不变, 不推进 judged,
+                   下一拍重试保持自愈; 盘内补扫会兜底)。
     🔴 取值窗口里的 bar 全部【已收盘】(cutoff 已排除成型 bar), 所以放宽到 N 根
        并不会让幻影信号回来 —— 幻影的根因是"判定成型中的 bar", 不是"看多根"。
     """
@@ -723,7 +1594,7 @@ def judge_closed(symbol, period, slot=None, rules=None, cutoff=None,
             picked = [s for s in signals
                       if s.get("idx") is not None and lo <= int(s["idx"]) < n]
         if not picked:
-            return None
+            return _empty_judge_result(symbol)     # 无信号: 空结果(已判定), 见 docstring
         if (tids or tnames):
             for s in picked:
                 s["template_ids"] = tids
@@ -731,7 +1602,7 @@ def judge_closed(symbol, period, slot=None, rules=None, cutoff=None,
         picked = _stamp_signals(picked, df, bars, period)
         picked = [s for s in picked if s.get("trigger_time")]
         if not picked:
-            return None
+            return _empty_judge_result(symbol)     # 无信号: 空结果(已判定)
         close_pos = n - 1
         close_val = _num(df["close"].iloc[close_pos])
         pre_settlement = None
@@ -820,6 +1691,9 @@ def _mk_result(period, long_items, short_items, extra=None):
             "no_live": 0,
             "long_count": len(long_items),
             "short_count": len(short_items),
+            # 🔴 [2026-10-20 21:00] 中间 bar 缺口(本拍只判了末根, 被跳过的中间 bar 所属标的)。
+            #   上层 _period_loop 据此触发一次盘内补扫; 空列表 = 无缺口。
+            "gap_symbols": list((extra or {}).get("gap_symbols") or []),
         },
         "long": long_items,
         "short": short_items,
@@ -841,47 +1715,257 @@ def _side_split(item):
 
 def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=8,
                            executor=None, symbol_rules=None, symbol_tpl=None,
-                           judged=None):
+                           judged=None, skip_ingest=False, ingest_delegate=None):
     """收盘事件驱动的一拍: ingest 新收盘 bar -> 只对"新的已收盘 bar"判定 -> 幂等结果。
 
     judged: {symbol: 最后判定的 bar_time(datetime)}, 跨拍去重(同一根 bar 只判一次)。
              传 None 则每拍都判最近一根已收盘 bar(靠落库幂等兜底)。
+    skip_ingest: True = 本拍【完全不发起取数】(休市期"不补根数"用), 但 judge 段照跑。
+             见 _period_loop 的 IDLE_JUDGE_ONLY 说明。
+    ingest_delegate: 可调用 obj(period, symbols) -> bool。缺口标的数 >= HANDOFF_MIN 时
+             调用它把取数【整体移交】给多账户补数线程(非阻塞); 返回 True 则本拍不取数
+             直接判定(补数与监控两边同时进行, 用户 2026-10-20 裁定); 返回 False/异常
+             则本线程照旧全量 ingest(零风险回退)。传 None = 完全不移交(旧行为)。
+
+    stats.gap_symbols: 本拍发现"跳过了中间 bar"的标的(批量落库后出现) —— 上层据此
+             触发一次盘内补扫(scan_engine._catchup_gap), 否则中间 bar 的信号永久丢失。
     """
     t0 = time.time()
     rules = rules or []
     judged = judged if judged is not None else {}
     cutoff = _closed_cutoff(period)
 
-    # 1) ingest: 只对"还没进仓库的已收盘 bar"写库(增量, 通常 0~1 根)
-    for sym in symbols:
+    # 🔴 [2026-10-21] 派生周期(15m/30m/60m)的【读窗口 cutoff 与取窗根数】必须按源周期(5m)口径,
+    #   否则 target 选择会把快窗过滤成空 -> 整拍跳过 -> 实时判定整周期失效。
+    #   病灶(用户 2026-10-21 11:00 实锤): 15m 桶 10:00(10:15 闭合) 落库拖到 10:18~10:30,
+    #   全靠补扫兜; 桶 10:45(11:00 闭合) 却 11:00:26 准点 —— 节奏取决于补扫何时跑。
+    #   原因: cutoff = _closed_cutoff("15m") = floor(now,15m)-15m = 10:00(10:15:10 时),
+    #         而最近 2 根源 bar 是 [10:10, 10:05] -> bars.index <= 10:00 过滤成 0 根 -> continue,
+    #         直到 10:30 cutoff 跳到 10:15 才判得出桶 10:00 -> 整整晚一个周期。
+    #   修法: 窗口 cutoff 取【源周期已收盘上界】(15m -> _closed_cutoff("5m") = 10:10),
+    #         且源 bar 根数要够【构成一个完整桶】(15m 需 3 根 5m -> 取 4 根留余量),
+    #         否则会拿残缺桶(缺首根)去判定 -> 指标失真。
+    #   ⚠️ 只改"读窗口"这一路; 完结判定(_est/完结上界)仍用本周期 cutoff, 语义不变。
+    _win_cut = cutoff
+    _win = 2
+    if period in DERIVED and SRC_OF.get(period) == "5m":
+        try:
+            _sc = _closed_cutoff("5m")
+            if _sc > _win_cut:
+                _win_cut = _sc
+            _win = max(2, int(DERIVE_FACTOR.get(period, 1)) + 1)
+        except Exception:
+            pass
+
+    # ================================================================ 完结短路
+    # [2026-10-20 用户裁定] 先判完结, 完结则【完全不发起取数】(原行为是取完再丢弃):
+    #   原来每拍对 symbols 逐只走 ingest_closed_bars -> _fetch_kline_df(读天勤内存序列)
+    #   + df.copy/to_datetime + get_roll + get_coverage, 开销付出后才比对 max_time
+    #   发现"没新 bar"写 0 根。实锤 3062 次/分钟里 99% 是这种空转。
+    #   现在: 一次 coverage 全表快照(TTL 3s) -> 只对【未完结】的标的取数。
+    #   坑3 兜底: 完结上界含盘次封顶 + cutoff 每拍重算(推进即自动解禁) +
+    #   gap_flag=1 一律判未完结 -> 天勤漏推一根时下一拍就会重新取数, 不会成永久缺口。
+    _need = list(symbols or [])
+    _est = {}                # 完结标的的"最后一根已收盘 bar"上界估计(judge 阶段免查库用)
+    if COMPLETE_SHORTCUT_ENABLED and period not in COMPLETE_NO_PERIODS and symbols:
+        try:
+            ub = complete_upper_bound(period)
+            src = SRC_OF.get(period, period)
+            _snap = coverage_snapshot(period=src)
+            if _snap:
+                _n = []
+                for sym in symbols:
+                    row = _snap.get((sym, src))
+                    ok = False
+                    if row and not row.get("gap_flag"):
+                        mt = row.get("max_time") or row.get("last_closed_time")
+                        if mt is not None:
+                            try:
+                                ok = pd.Timestamp(mt) >= pd.Timestamp(ub)
+                            except Exception:
+                                ok = False
+                            if ok:
+                                # load_window 的末根 bar_time 恒 <= min(库末根, cutoff)
+                                # (派生周期同理: 其末根标签 <= 源周期末根 bar_time)
+                                _est[sym] = min(pd.Timestamp(mt), pd.Timestamp(cutoff))
+                    if not ok:
+                        _n.append(sym)
+                _need = _n
+                _bump("skip_complete", len(symbols) - len(_n))
+            # _snap 为 None(查库失败) -> _need 保持全量, 保守取数, 不因优化丢数据
+        except Exception as e:
+            _set_error(f"complete_gate {period}: {e}")
+            _need = list(symbols or [])
+            _est = {}
+    # --------------------------------------------------------------- 1) ingest
+    # [PM] 埋点: 一拍分段计时(临时, 跑完删)。pm_ing0/monotonic 只在 PM 开启时有值。
+    pm_ing0 = time.time() if PM_PROBE else 0.0
+    # 🔴 [2026-10-20 16:20] 接上停机锚点: 启动后的【第一拍】读一次 coverage 锚点,
+    #   判定"上一轮完结时间与本轮是否紧邻"。不紧邻(停机过/落后多) -> 需要补根数;
+    #   紧邻 -> 不补, 直接走下面的完结短路(逐标的判断)。
+    #   结果缓存在 _ANCHOR_STATE, 只算一次, 不会每拍查库。
+    #   回滚: 置环境变量 ANCHOR_DISABLE=1 即完全不做锚点判定(等同改动前)。
+    if not ANCHOR_DISABLE:
+        try:
+            _anc = _read_boot_anchor()
+            if _anc.get("checked") and _anc.get("need_backfill"):
+                # 需要补: 强制走全量取数(忽略下面的完结短路), 把停机期间的缺口补齐
+                _need = list(symbols or [])
+                _est = {}
+        except Exception as e:
+            _set_error(f"anchor_gate {period}: {e}")
+    # 🔴 [2026-10-20 21:00] 补数移交: 缺口大 -> 取数整体交给多账户补数线程, 本拍直接判定。
+    #   原行为: 本线程对 _need 全量 ingest, 停机重启后一拍几分钟, 监控判定被堵
+    #           (用户实锤: "补充完了, 然后才会触发监控")。
+    #   现在: delegate 非阻塞入队即返回; 补数线程按账户并行填仓库, 本拍照常 judge,
+    #          两边同时进行。重复的 bar 由 ingest 增量语义 + upsert 幂等天然去重。
+    #   移交被拒(补数线程没起来/队列满) -> 返回 False, 本线程照旧全量 ingest, 零风险。
+    _handed_off = False
+    if (HANDOFF_ENABLED and ingest_delegate is not None and not skip_ingest
+            and _need and len(_need) >= HANDOFF_MIN):
+        try:
+            _handed_off = bool(ingest_delegate(list(_need), period))
+            if _handed_off:
+                _bump("handoff", len(_need))
+        except Exception as e:
+            _set_error(f"ingest_delegate {period}: {e}")
+            _handed_off = False
+    # 🔴 [2026-10-20 G 方案·用户裁定] "补一个, 监控一个" —— 不再等全部标的取完再判。
+    #
+    # 🔴 [2026-10-20 15:55 修正] 本段由【总开关 SCAN_SPLIT_GATE 控制, 默认 0(关闭)】。
+    #   自查发现原实现有语义 bug: `_batch = pm_ready + pm_wait` 把【已就绪】的也全量 ingest 了
+    #   (实测 ready=86 batch=87 ms=113763), 等于没优化还多跑一轮探针。
+    #   现默认走回原串行全量(干净逻辑), 保留本段代码便于回退/对比。
+    #   需要重新启用时: 置环境变量 SCAN_SPLIT_GATE=1。
+    #
+    # 原设计说明(保留):
+    #   1) 先用一次【零等待的探测】把"已经填满序列"的标的挑出来(见 _split_ready);
+    #   2) 只对这部分跑 ingest -> 立即进 judge;
+    #   3) 未就绪的按【轮转切片】处理(每拍只处理 INGEST_ROTATE_BUDGET 个)。
+    pm_ready, pm_wait = ([], [])
+    if SCAN_SPLIT_GATE and symbols:
+        try:
+            # 🔴 必须【按 symbol 排序】再做轮转: _need 来自 coverage 快照(dict 序),
+            #   每拍顺序可能不同 -> 若按不稳定的下标切片, 某些标的会反复被跳过(饥饿)。
+            pm_ready, pm_wait = _split_ready(slot, sorted(_need), period)
+        except Exception as e:
+            _set_error(f"split_ready {period}: {e}")
+            pm_ready, pm_wait = list(_need), []
+    # 轮转预算: 未就绪的每拍只处理 N 只, 保证一拍不会被长尾拖死。
+    if SCAN_SPLIT_GATE and len(pm_wait) > INGEST_ROTATE_BUDGET:
+        _rot = _ROT_STATE.setdefault(period, {"i": 0})
+        st = _ROT_STATE[period]["i"] % len(pm_wait)
+        pm_wait = pm_wait[st:st + INGEST_ROTATE_BUDGET]
+        _ROT_STATE[period]["i"] = st + INGEST_ROTATE_BUDGET
+    elif not SCAN_SPLIT_GATE:
+        # 开关关闭: 保持改动前的行为 —— 未完结的【全部】参与(不做轮转切片)
+        pm_wait = list(_need)
+    # 🔴 [2026-10-20 20:20 用户口径第三条] "如果没开盘, 则补根数功能就可以不用走了, 直接监控":
+    #   上一盘已完结 + 当前未开盘时, _period_loop 传 skip_ingest=True 进来。
+    #   本拍【完全不发起取数】(batch 清空), 但下面的 judge 段照常跑 ——
+    #   否则重启后 judged 全空, 却因为"整拍跳过"一直判不了上一盘末根,
+    #   前台要干等到下一盘(21:00)才出新数据(用户实锤截图: 重启后整段没新数据)。
+    #   判定开销可控: 完结标的的 est 已在上面算好, judged 到位的直接免查库跳过。
+    if skip_ingest:
+        pm_ready, pm_wait = [], []
+    # 🔴 [2026-10-20 21:00] 已整体移交补数线程 -> 本拍不再取数(避免与补数线程重复劳动),
+    #   但下面的 judge 段照常跑(补数线程填进来的 bar, 下一拍/本拍就能判到)。
+    if _handed_off:
+        pm_ready, pm_wait = [], []
+    # 本拍实际要 ingest 的 = 已就绪的(全做) + 轮转到的未就绪的(少量)
+    _batch = pm_ready + pm_wait
+    for sym in _batch:
         try:
             ingest_closed_bars(slot, sym, period, cutoff=cutoff)
         except Exception:
             pass
+    # [PM] ingest 段结束 —— 与下面 judge 段的时间差即为"取数+写库"总开销
+    if PM_PROBE:
+        _pm("tick_ingest", per=period, total=len(symbols), need=len(_need),
+            ready=len(pm_ready), rotate=len(pm_wait), batch=len(_batch),
+            skipped=len(symbols) - len(_need), slot=type(slot).__name__,
+            ms=int((time.time() - pm_ing0) * 1000))
+
+    # 独立换月巡检(坑2): 完结短路后 ingest 不再跑, roll 检测必须独立存在。
+    # 只在源周期(5m/day)线程上跑, 且低频(ROLL_SCAN_INTERVAL=5 分钟);
+    # 只巡检【未完结标的】(本就要取数, 巡检顺带), 不额外增加取数。
+    if (KLINE_ROLL_REFRESH_ENABLED and period in ("5m", "day")
+            and _need and roll_scan_due() and slot is not None):
+        try:
+            roll_scan_once(slot, _need)
+        except Exception as e:
+            _set_error(f"roll_scan {period}: {e}")
 
     # 2) judge: 仅当最近一根已收盘 bar 比上次判定的新
+    #    完结标的(2026-10-20 短路): 库里末根就是上界且本周期不会再有新 bar ->
+    #    若 judged 已到该上界, 本拍无需再查库(load_window 实测 11.5ms/只)。
+    #    未判过(judged 缺该项)则照常判一次, 保证重启后不漏判。
+    # 🔴 [PM] 埋点: judge 段0(逐只 load_window 扫窗口)计时 —— 跑完删
+    pm_judge0 = time.time() if PM_PROBE else 0.0
+    pm_scanned_win = 0
     todo = []
+    # 🔴 [2026-10-20 21:00] 中间 bar 缺口检测: 本拍只判【最新一根】, 而补数线程/停机重启
+    #   会把一批 bar 一次性灌进仓库 -> prev 与 target 之间的 bar 永远不会被实时判定触到
+    #   (10-20 实锤: 下午盘 5m 信号从 11:25 直接跳到 14:55, 中间 13:00-14:50 全丢)。
+    #   检测到就记进 stats.gap_symbols, 由上层(_period_loop)触发一次盘内补扫兜底
+    #   (backfill_from_store 逐根判 + 唯一键幂等落库, 见 scan_engine._catchup_gap)。
+    gap_syms = []
     for sym in symbols:
+        est = _est.get(sym)
+        if est is not None:
+            prev = judged.get(sym)
+            if prev is not None and pd.Timestamp(prev) >= est:
+                continue                  # 完结且已判过 -> 免查库直接跳过
         bars = None
         try:
-            bars = load_window(sym, period, cutoff=cutoff, win=2)
+            bars = load_window(sym, period, cutoff=_win_cut, win=_win)
         except Exception:
             bars = None
+        pm_scanned_win += 1
         if bars is None or bars.empty:
             continue
         target = bars.index[-1]
         prev = judged.get(sym)
         if prev is not None and pd.Timestamp(prev) >= target:
             continue                      # 这根已判过 -> 本拍跳过(事件驱动)
+        if prev is not None:
+            try:
+                # prev 与 target 之间还有已收盘 bar -> 本拍只判 target, 中间的会被跳过
+                _pi = bars.index.get_loc(pd.Timestamp(prev))
+                if bars.index.get_loc(target) - _pi > 1:
+                    gap_syms.append(sym)
+            except (KeyError, ValueError):
+                # 🔴 [2026-10-21 16:20 jd 14:45 金叉漏报实锤] prev 滑出 win=2 预检窗口
+                #   (judged 停在更早的 bar, 如重启后补数高峰挤压判定拍 -> 一次落后 >=2 根):
+                #   原 except pass 直接吞掉 -> gap 兜底永不触发, 中间 bar 的信号永久丢失。
+                #   prev 在窗口下界之前 = target 与 prev 之间至少隔 1 根未判 bar -> 同样是缺口。
+                try:
+                    if pd.Timestamp(prev) < bars.index[0]:
+                        gap_syms.append(sym)
+                except Exception:
+                    pass           # 换月重灌等异常窗口: 放弃本拍缺口标记
+            except Exception:
+                pass                       # prev 不在窗口内(换月重灌等): 不判缺口
         todo.append((sym, target))
+    if PM_PROBE:      # [PM] 埋点: judge 段0(扫窗口)统计 —— 跑完删
+        _pm("judge_scanwin", per=period, total=len(symbols), need=len(_need),
+            est=len(_est), queried=pm_scanned_win, todo=len(todo),
+            ms=int((time.time() - pm_judge0) * 1000))
     if not todo:
-        return _mk_result(period, [], [], {"elapsed": time.time() - t0, "total": len(symbols)})
+        if PM_PROBE:      # [PM] 埋点: 整拍无新判定(跑完删)
+            _pm("tick", per=period, total=len(symbols), need=len(_need), judged=0,
+                ing_ms=int((time.time() - pm_ing0) * 1000),
+                all_ms=int((time.time() - t0) * 1000))
+        return _mk_result(period, [], [], {
+            "elapsed": time.time() - t0, "total": len(symbols),
+            "gap_symbols": gap_syms,
+        })
 
     own = executor is None
     exe = executor if executor is not None else ThreadPoolExecutor(max_workers=max_workers)
     items, scanned, failed = [], 0, 0
     try:
-        futs = {exe.submit(judge_closed, sym, period, slot, rules, cutoff, tgt,
+        futs = {exe.submit(judge_closed, sym, period, slot, rules, _win_cut, tgt,
                            symbol_rules, symbol_tpl): (sym, tgt) for sym, tgt in todo}
         for fut in as_completed(futs):
             sym, tgt = futs[fut]
@@ -897,6 +1981,11 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
     finally:
         if own:
             exe.shutdown(wait=False)
+    # 🔴 [PM] 埋点: judge 段1(并发判定)结束 —— 跑完删
+    if PM_PROBE:
+        _pm("judge_exec", per=period, todo=len(todo), scanned=scanned,
+            failed=failed, items=len(items),
+            ms=int((time.time() - pm_ing0) * 1000))
 
     # 3) 幂等: 同一 (symbol, rule_id, type, 【该信号自己那一根的 bar_time】) 已落库则跳过。
     #    注意: 取值根数放开后, 一个标的的结果可能含【多根 bar】上的信号, 所以必须按
@@ -949,19 +2038,33 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
     for sym, tgt, _res in items:
         judged[sym] = tgt.to_pydatetime()
 
+    if PM_PROBE:      # [PM] 埋点: 整拍(judge 完成) —— 跑完删
+        _pm("tick", per=period, total=len(symbols), need=len(_need), judged=len(todo),
+            scanned=scanned, failed=failed, sigs=len(per_sym),
+            ing_ms=int((time.time() - pm_ing0) * 1000),
+            all_ms=int((time.time() - t0) * 1000))
+
     return _mk_result(period, long_items, short_items, {
         "elapsed": time.time() - t0, "total": len(symbols),
         "scanned": scanned, "failed": failed,
+        "gap_symbols": gap_syms,
     })
 
 
 def backfill_from_store(symbols, slot, period="day", rules=None, start=None, end=None,
-                        max_workers=8, executor=None, symbol_rules=None, symbol_tpl=None):
+                        max_workers=8, executor=None, symbol_rules=None, symbol_tpl=None,
+                        on_progress=None):
     """补扫: 把 [start, end] 区间内【每一根已收盘 bar】逐根判定, 信号精确归位。
 
     这是 lu 周线错档与"今天翻出前几天金叉"的正解 —— 不翻历史窗口找交叉,
     而是每根 bar 在它自己收盘那一刻被判定一次(此处是离线回放同一判定)。
     派生周期(周/月/季)先由日线仓库本地重采样再逐根判(同 _resample_daily 口径)。
+
+    🔴 [2026-10-21] on_progress 增量回调(可选): 默认 None = 旧行为(全收齐才返回)。
+      传入时每收集 20 个新判定结果就把"已判出的 items 片段"交给回调
+      (调用方自行 merge+落库) —— 治"5m 补扫 7根x87只判 3 分钟才一次性出信号,
+      用户观感 15m 先出、5m 卡住"(dev 09:25 启动实锤: 15m 09:30 出, 5m 09:33 才出)。
+      回调抛异常只吞不传播; 不传的调用方(_catchup_gap 等)行为零变化。
     """
     t0 = time.time()
     rules = rules or []
@@ -993,6 +2096,7 @@ def backfill_from_store(symbols, slot, period="day", rules=None, start=None, end
             for t in idxs:
                 futs[exe.submit(_judge_at, sym, period, slot, rules, bars, t,
                                 symbol_rules, symbol_tpl)] = (sym, t)
+        _fresh = []          # 自上次 flush 以来新判出的 key(增量回调用)
         for fut in as_completed(futs):
             scanned += 1
             try:
@@ -1006,6 +2110,29 @@ def backfill_from_store(symbols, slot, period="day", rules=None, start=None, end
             key = (sym, t)
             if key not in out:
                 out[key] = res
+                _fresh.append(key)
+            # 🔴 [2026-10-21] 增量 flush: 每 20 个新判定就把片段交给调用方,
+            #   不用等整批(5m 补扫 609 次判定, 整批要几分钟, 期间前端无信号)。
+            if on_progress is not None and len(_fresh) >= 20:
+                _pl, _ps = [], []
+                for k in _fresh:
+                    for side, it in _side_split(out[k]):
+                        (_pl if side == "long" else _ps).append(it)
+                try:
+                    on_progress({"ok": True, "period": period,
+                                 "long": _pl, "short": _ps})
+                except Exception:
+                    pass
+                _fresh.clear()
+        if on_progress is not None and _fresh:     # 尾批 flush
+            _pl, _ps = [], []
+            for k in _fresh:
+                for side, it in _side_split(out[k]):
+                    (_pl if side == "long" else _ps).append(it)
+            try:
+                on_progress({"ok": True, "period": period, "long": _pl, "short": _ps})
+            except Exception:
+                pass
     finally:
         if own:
             exe.shutdown(wait=False)
@@ -1070,9 +2197,14 @@ def _judge_at(symbol, period, slot, rules, bars, target, symbol_rules, symbol_tp
         closes_all = list(df["close"])
         ma60 = _ma_at(closes_all, pos, 60)
         ma20 = _ma_at(closes_all, pos, 20)
+        # [2026-10-27] BOLL 方向按钉住 bar 位置(只用该 bar 及之前的数据, 不偷看后文)
+        _bd = _boll_dirs_row(closes_all[:pos + 1])
         for s in picked:
             s["ma60"] = ma60
             s["ma20"] = ma20
+            s["boll_u_dir"] = (_bd["u"] if _bd else None)
+            s["boll_m_dir"] = (_bd["m"] if _bd else None)
+            s["boll_l_dir"] = (_bd["l"] if _bd else None)
         _bump("judged")
         return {
             "symbol": symbol, "real_symbol": symbol,
@@ -1084,3 +2216,321 @@ def _judge_at(symbol, period, slot, rules, bars, target, symbol_rules, symbol_tp
     except Exception as e:
         _set_error(f"judge_at {symbol}/{period}@{target}: {e}")
         return None
+
+# =============================================================================
+# 【幻影信号】成型中(未闭合)即报 —— 2026-10-21 用户裁定
+# -----------------------------------------------------------------------------
+# 需求原话: "我调查了, 确实存在你说的幻影金叉的情况, 但是, 我需要实时性,
+#   如果当前金叉没闭合, 计算是金叉, 我仍然需要你放出来, 但是, 你可以改一个颜色,
+#   让用户自己判断, 你只告诉用户是幻影金叉就好。死叉也需要。"
+#
+# 机制: 成型中的那根 bar(天勤 K 线对象末根)不在仓库里(ingest 只写已收盘),
+#   所以【正式信号】永远要等它闭合。本链路把 slot 实时序列的末根接进窗口,
+#   派生后判定末根(成型中的桶)上的交叉 -> 立即落独立表 -> 前端换色 + 标注
+#   "幻影金叉/幻影死叉"。收盘定型后由正式信号表接管(前端按 bar_time 匹配去重)。
+#
+# 为什么单独一张表: t_scan_signal_history 有业务唯一键
+#   (period, symbol, rule_id, signal_type, trigger_time), 幻影信号与定型后的
+#   正式信号【同一根 bar 同一类型】会撞键 -> 幻影必须独立存储。
+EDGE_ENABLED = _env_flag("EDGE_SIGNAL_ENABLED", "1")     # 默认开(用户 2026-10-21 裁定: 实时性优先)
+EDGE_PERIODS = ["5m", "15m", "day"]                       # 5m/15m + day(日线重算极廉价: 一天一根bar)
+EDGE_MIN_BARS = 45                                        # MACD 种子门槛(同 MIN_BARS)
+EDGE_SAVE_INTERVAL = 5.0                                  # 落库节流(秒)
+_EDGE_LAST_SAVE = {}                                      # (period) -> 上次落库时刻
+_EDGE_LOCK = threading.Lock()
+
+_EDGE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS t_scan_edge_signal (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  symbol VARCHAR(64) NOT NULL,
+  period VARCHAR(16) NOT NULL,
+  side VARCHAR(8) NOT NULL,
+  signal_type VARCHAR(32) NOT NULL,
+  rule_id VARCHAR(64) NOT NULL,
+  rule_name VARCHAR(128) NULL,
+  bar_time DATETIME NOT NULL,
+  trigger_time DATETIME NOT NULL,
+  close_price DECIMAL(18,6) NULL,
+  change_pct DECIMAL(18,6) NULL,
+  detected_at DATETIME NOT NULL,
+  UNIQUE KEY uk_edge (period, symbol, rule_id, signal_type, bar_time),
+  KEY idx_edge_bar (bar_time)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+"""
+
+
+def ensure_edge_table():
+    """幂等建表(独立于正式信号表)。"""
+    try:
+        from services import futures_db as fdb
+        conn = fdb.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_EDGE_TABLE_SQL)
+            conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return True
+    except Exception as e:
+        print(f"[幻影信号] 建表失败: {e}")
+        return False
+
+
+def detect_edge_signals(symbol, period, slot=None, rules=None, symbol_rules=None, symbol_tpl=None):
+    """判定【成型中那根】上的交叉信号(幻影信号)。
+
+    返回: {"ok": bool, "forming": bool, "bar_time": datetime|None,
+           "signals": [ {rule_id, rule_name, type, side, bar_time, close, ...} ]}
+    - 数据来源: slot 的天勤 K 线对象(复用已有订阅, 【不新建对象】, 不撞订阅上限)
+    - 成型判定: 末根 bar_time + 周期 > now -> 该根尚未闭合
+    - 只取【末根】上的信号(中间的已收盘 bar 由正式信号链路负责)
+    """
+    if not EDGE_ENABLED:
+        return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+    if period not in EDGE_PERIODS or slot is None:
+        return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+    try:
+        from services import futures_kline as fk
+        from services import indicators
+        from services import scan_engine as se
+        src = SRC_OF.get(period, period)
+        # 🔴 [2026-10-29] day 不在 DUR(只有 1m~60m), 必须回落 _DAY_DUR(86400),
+        #   否则 dur=None 被下方 if not dur 拦截 -> 幻影永远扫不出 day 信号。
+        dur = DUR.get(period) or _DAY_DUR
+        if not dur:
+            return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+        count = SRC_FETCH_COUNT.get(src, 600)
+        # 复用监控已有的 K 线对象读实时序列(末根=成型中那根)
+        _dur = DUR[src] if src in DUR else _DAY_DUR   # duration 是【秒数】(同 ingest 口径)
+        # 🔴 [2026-10-21] allow_unfinished=True: 天勤进行中末根 datetime=0(收盘后才推),
+        #   旧就绪判据要求"末根 datetime>0" -> 成型窗口内永不就绪 -> 幻影全天 0 条。
+        df, real = fk._fetch_kline_df(slot, symbol, _dur, count, deadline_sec=2.0,
+                                      allow_unfinished=True)
+        if df is None or len(df) < EDGE_MIN_BARS:
+            return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+        df = df.copy()
+        # 🔴 [2026-10-21 幻影链路两层修复] 全天 0 条实锤(t_scan_edge_signal 全表空):
+        # ① 原来用 pd.to_datetime(df.index) —— df 的 index 是 RangeIndex(0..n-1),
+        #    转出来全是 1970 -> 成型判定 1970+dur <= now 恒真 -> 永远判"已闭合"返回空。
+        #    正确口径 = datetime 列(UTC 纳秒) + 8h -> 北京时间(与本文件派生口径一致)。
+        # ② 天勤【进行中末根 datetime=0, 收盘后才推】: 修复①后该根 index 仍是 1970,
+        #    会落错派生桶/毒化成型判定 -> 用 floor(now, 源周期) 推算它的真实桶起点
+        #    (与 _derive_from_intraday 自然时钟分桶同口径)。配合修复①两层缺一不可。
+        _bt = pd.to_datetime(df["datetime"].astype("int64"), unit="ns") + _dt.timedelta(hours=8)
+        try:
+            if _bt.iloc[-1] < pd.Timestamp("2000-01-01"):
+                src_dur = int(DUR.get(src, 300))
+                _now_ns = int(pd.Timestamp(_bj_now()).value)
+                _bt.iloc[-1] = pd.Timestamp(
+                    (_now_ns // (src_dur * 10 ** 9)) * (src_dur * 10 ** 9))
+        except Exception:
+            pass
+        df["_bt"] = _bt
+        df = df.set_index("_bt")
+        df = df.sort_index()
+        # 派生(保留成型中的桶!)
+        bars = df
+        if period in DERIVED:
+            # 🔴 [2026-10-22 性能修复] 旧实现把全量 count(5m=3600) 根 5m 直接喂给
+            #   _derive_from_intraday -> resample 对 3600 行重采样成 ~1200 根 15m 再算 MACD,
+            #   计算量约为监控侧(现算 ~300 根, 见 _ind_from_store 注释)的 4~8 倍, 且每轮对
+            #   87 只重复, 在 GIL 竞争下把幻影扫描单轮从 ~26s 劣化到数分钟(实锤: 15m 幻影
+            #   延迟 1.5~11 分钟, 5m 因只 tail(135) 故大多 ~1 分钟, 不对称铁证)。
+            #   修复: 只取派生所需的最近源根数尾部(15m 由 5m 派生, ~135 根 15m 需 ~405~700
+            #   根 5m, 含成型中的那根), 输出也限 EDGE_MIN_BARS*3 —— 与监控侧同量级, 且不动
+            #   count(取数缓存键, 改了=新建订阅撞上限)。天勤 K 线对象已焐热, 取 3600 是瞬时
+            #   切片, 此处截尾只省 resample/MACD 计算, 不省网络。
+            _factor = DERIVE_FACTOR.get(period, 3)
+            _src_tail = max(_factor * EDGE_MIN_BARS * 3, 700)
+            bars = _derive_from_intraday(df.tail(_src_tail), period, EDGE_MIN_BARS * 3,
+                                        drop_unfinished=False)
+            if bars is None or len(bars) < EDGE_MIN_BARS:
+                return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+        else:
+            bars = df.tail(EDGE_MIN_BARS * 3)
+        if bars is None or bars.empty:
+            return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+        last = pd.Timestamp(bars.index[-1])
+        now = pd.Timestamp(_bj_now())
+        if last + pd.Timedelta(seconds=dur) <= now:
+            return {"ok": False, "forming": False, "bar_time": None,
+                    "signals": []}          # 末根已闭合 -> 不是幻影, 交给正式链路
+        # 指标 + 判定(只取末根)
+        ind = indicators.compute_all(bars)
+        cfg_rules = _resolve_rules(symbol, rules or [], symbol_rules)
+        sigs = se.detect_signals(bars, ind, _rules_for_pinned_bar(cfg_rules, len(bars)))
+        n = len(bars)
+        picked = [s for s in (sigs or []) if s.get("idx") is not None and int(s["idx"]) == n - 1]
+        out = []
+        for s in picked:
+            item = dict(s)
+            item["bar_time"] = last.to_pydatetime()
+            item["trigger_time"] = last.strftime("%Y-%m-%d %H:%M")
+            item["close"] = _num(bars["close"].iloc[-1])
+            item["real_symbol"] = real
+            out.append(item)
+        return {"ok": True, "forming": True, "bar_time": last.to_pydatetime(),
+                "signals": out}
+    except Exception as e:
+        return {"ok": False, "forming": False, "bar_time": None, "signals": [],
+                "error": str(e)}
+
+
+def save_edge_signals(period, items):
+    """幻影信号落独立表(INSERT IGNORE + 唯一键幂等: 同一根 bar 反复判定只存一条)。"""
+    if not items:
+        return 0
+    try:
+        from services import futures_db as fdb
+        now = datetime.now()
+        rows = []
+        for it in items:
+            bt = it.get("bar_time")
+            if bt is None:
+                continue
+            rows.append((it.get("symbol") or "", period, it.get("side") or "long",
+                         it.get("type") or "", it.get("rule_id") or "",
+                         it.get("rule_name") or "", bt, bt,
+                         it.get("close"), it.get("change_pct"), now))
+        if not rows:
+            return 0
+        conn = fdb.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT IGNORE INTO t_scan_edge_signal "
+                    "(symbol, period, side, signal_type, rule_id, rule_name, bar_time, "
+                    " trigger_time, close_price, change_pct, detected_at) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+                _n = cur.rowcount or 0
+            conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return _n
+    except Exception as e:
+        print(f"[幻影信号] 落库失败({period}): {e}")
+        return 0
+
+
+def query_edge_signals(period=None, since_minutes=180, limit=200, since_dt=None):
+    """查最近的幻影信号(供前端渲染)。
+    since_dt 优先: 传入绝对起点(如交易日起点)时按它过滤; 否则用 since_minutes 相对窗口。
+    [2026-10-22] 新增 since_dt, 让幻影保留到整个交易日(与 /multi/today 交易日视图对齐),
+    不再用固定相对窗口 -> 盘中幻影不会提前消失, 满足"幻影叉保留"诉求。"""
+    try:
+        from services import futures_db as fdb
+        if since_dt is not None:
+            since = since_dt
+        else:
+            since = datetime.now() - _dt.timedelta(minutes=int(since_minutes))
+        conn = fdb.get_connection()
+        try:
+            rows = None
+            confirmed_keys = set()
+            with conn.cursor() as cur:
+                if period:
+                    cur.execute(
+                        "SELECT symbol, period, side, signal_type, rule_id, rule_name, "
+                        "bar_time, trigger_time, close_price, change_pct, detected_at "
+                        "FROM t_scan_edge_signal WHERE period=%s AND detected_at >= %s "
+                        "ORDER BY detected_at DESC LIMIT %s", (period, since, int(limit)))
+                else:
+                    cur.execute(
+                        "SELECT symbol, period, side, signal_type, rule_id, rule_name, "
+                        "bar_time, trigger_time, close_price, change_pct, detected_at "
+                        "FROM t_scan_edge_signal WHERE detected_at >= %s "
+                        "ORDER BY detected_at DESC LIMIT %s", (since, int(limit)))
+                rows = cur.fetchall()
+                # 🔴 [2026-10-22] 两只 SELECT 在同一 REPEATABLE READ 快照内: 若真叉在
+                #   第一条(幻影)查询之后才提交, 第二条(确认)查询会因快照旧而漏看 ->
+                #   单次请求内也可能误判"虚惊"。两条之间主动 rollback 结束当前快照,
+                #   让确认查询拿到最新已提交数据(配合 _return_connection 的归还回滚,
+                #   同时杜绝跨请求旧快照)。
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                # [2026-10-22] 实时判定每只幻影是否被收盘真叉确认:
+                #   真叉 t_scan_signal_history 的 trigger_time = 该 bar 起始时间(与幻影
+                #   bar_time 同源同值), 唯一键 (period,symbol,rule_id,signal_type,trigger_time);
+                #   故用 (period,symbol,signal_type,rule_id,bar_time) 关联即可。不删记录,
+                #   只算状态, 满足"幻影保留、收盘无真叉标未确认(虚惊)"。
+                _bts = sorted({str(r[6]) for r in rows}) if rows else []
+                if _bts:
+                    try:
+                        cur.execute(
+                            "SELECT period, symbol, signal_type, rule_id, trigger_time "
+                            "FROM t_scan_signal_history WHERE trigger_time IN %s", (_bts,))
+                        for h in cur.fetchall():
+                            confirmed_keys.add((h[0], h[1], h[2],
+                                                (h[3] or ''), str(h[4])))
+                    except Exception as _e:
+                        print(f"[幻影信号] 确认关联查询失败: {_e}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        out = []
+        _now = datetime.now()
+        for r in rows or []:
+            _sym, _per, _side, _stype = r[0], r[1], r[2], r[3]
+            _rid = (r[4] or '')
+            _bt = r[6]
+            # 收盘判定: bar 起始 + 周期秒长 + 缓冲(等真叉落库); 否则视为成型中(pending)
+            try:
+                _bt_str = str(_bt)
+                try:
+                    _bt_dt = datetime.strptime(_bt_str, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    _bt_dt = datetime.strptime(_bt_str, "%Y-%m-%d %H:%M")
+                _dur = DUR.get(_per, 300)
+                _closed = (_now - _bt_dt).total_seconds() >= (_dur + 180)
+            except Exception:
+                _closed = False
+            _key = (_per, _sym, _stype, _rid, str(_bt))
+            if not _closed:
+                _status = "pending"
+            elif _key in confirmed_keys:
+                _status = "confirmed"
+            else:
+                _status = "unconfirmed"
+            out.append({"symbol": _sym, "period": _per, "side": _side, "type": _stype,
+                        "rule_id": _rid, "rule_name": r[5], "bar_time": str(_bt),
+                        "trigger_time": str(r[7]), "close": r[8], "change_pct": r[9],
+                        "detected_at": str(r[10]), "edge": True,
+                        "edge_status": _status,
+                        # [2026-10-22] 幻影信号补中文合约名: 否则前端 fkMergeEdge 默认
+                        # display_name=e.symbol 会显示原始代码(如 KQ.m@DCE.bb)。
+                        "display_name": fdb.symbol_display_name(_sym, _sym)})
+        return out
+    except Exception as e:
+        print(f"[幻影信号] 查询失败: {e}")
+        return []
+
+
+def purge_edge_signals(keep_minutes=240):
+    """清理老幻影记录(只保留最近 N 分钟, 防表无限增长)。"""
+    try:
+        from services import futures_db as fdb
+        since = datetime.now() - _dt.timedelta(minutes=int(keep_minutes))
+        conn = fdb.get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM t_scan_edge_signal WHERE detected_at < %s", (since,))
+                n = cur.rowcount or 0
+            conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return n
+    except Exception:
+        return 0

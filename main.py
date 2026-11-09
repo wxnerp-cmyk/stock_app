@@ -2654,7 +2654,7 @@ def _get_chain_live_greeks(underlying, chain):
             print(f"[希腊值] 文华商品指数估算失败: {e}")
 
         ex = chain.get("exercise_dates") or [None]
-        t = option_greeks.annualized_t(ex[0]) if ex and ex[0] else None
+        t = option_greeks.annualized_t_trading(ex[0]) if ex and ex[0] else None
         r = option_greeks.RISK_FREE_RATE
         v0 = option_greeks.DEFAULT_VOL
 
@@ -2703,7 +2703,7 @@ def _get_chain_live_greeks(underlying, chain):
                 q = quotes.get(sym, {})
                 opt_price = q.get("last")       # 展示价(真实成交价→昨结算→盘口均价→昨收): 用于IV/时间价值/溢价率/杠杆; 无成交时回退, 与WH6等终端一致
                 # 用每行权价自己的 exercise_date 算 t，避免把不同行权日混用同一个 t
-                t_i = option_greeks.annualized_t(ex_date) if ex_date else t
+                t_i = option_greeks.annualized_t_trading(ex_date) if ex_date else t
                 g = option_greeks.compute_greeks(S, k, r, v0, t_i, cls) if (S is not None and t_i and t_i > 0) else None
                 delta = (g["delta"] if g else None)
                 bs = option_greeks.compute_bs_value(S, k, r, v0, t_i, cls) if (S is not None and t_i and t_i > 0) else None
@@ -5036,8 +5036,9 @@ from services import future_monitor
 future_monitor.register_routes(app, _slots, DEFAULT_ACCT_KEY, _resolve_slot)
 
 # 注册期权费率模块（2026-10-12 独立大模块：费率=平值期权价/标的价×365/到期天数，低/高两分区排序）
+# 2026-10-26: 传 slot_factory=get_slot 供后台扫描线程按账号取/建槽（failover 用）
 from services import option_rate
-option_rate.register_routes(app, _slots, DEFAULT_ACCT_KEY, _resolve_slot)
+option_rate.register_routes(app, _slots, DEFAULT_ACCT_KEY, _resolve_slot, slot_factory=get_slot)
 
 
 def _load_expiry_cache(cache_key, year, month):
@@ -5262,6 +5263,13 @@ def api_chain_smile():
 
 def main():
     global futures_db
+    # [2026-11-09] 卡顿取证探针（默认关闭）：安装根放 perf_probe.on 或设 PERF_PROBE=1 才启用。
+    # 关闭时只做一次文件/环境变量判断，不注册钩子、不起线程、不写盘，对启动与行情零影响。
+    try:
+        from services import perf_probe
+        perf_probe.install(app)
+    except Exception as _pp_e:
+        print("[卡顿取证] 探针初始化失败(已忽略): %s" % _pp_e)
     # 提前在全局层面确保 futures_db 可用: 下方 main() 内 5267/5298 两处 `from services import
     # futures_db` 均无 global 声明, 被 Python 当作闭包 cell; 当网关(:9000)未就绪(注册回调不触发)
     # 且 6s 内未取到配置时, 该 cell 未被填充, 5290 行引用即抛 UnboundLocalError 导致整个进程启动崩溃。
@@ -5356,7 +5364,8 @@ def main():
     # 2026-09-21: 只绑 127.0.0.1 —— 局域网无法直连 5088（端口不可见），
     # 全部流量必须经网关 :9000 注入账户+令牌；网关与本服务同机，代理不受影响。
     _flask = _th.Thread(target=lambda: app.run(host="127.0.0.1", port=5088,
-                                               debug=False, use_reloader=False), daemon=True)
+                                               debug=False, use_reloader=False,
+                                               threaded=True), daemon=True)
     _flask.start()
     print("[OK] Flask 已在后台线程监听 :5088；主线程运行 TqSdk 轮询/订阅循环...")
     # 启动后台预热技术分析指标缓存(默认6 + 候选11 共17指数去重): 把冷算 18s 从"用户点击时"

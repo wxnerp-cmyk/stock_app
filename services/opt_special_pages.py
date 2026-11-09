@@ -83,14 +83,16 @@ def _quote_chg_pct(lp, pre):
     return chg, chg / pre * 100.0
 
 
-def _batch_quote_map(symbols, max_wait=1.0, require_last=True):
+def _batch_quote_map(symbols, max_wait=1.0, require_last=True, slot=None):
     """批量订阅并读取行情；返回 symbol -> {last,pre_close,chg,pct,volume,oi,bid,ask}。
     require_last=False 时，只要合约有成交量/持仓量/盘口等任一行情字段即返回（用于盘后仍有持仓的主力筛选）。
-    """
-    if not _SLOTS or not _DEFAULT_KEY:
-        if _GET_SLOT is None:
-            return {}
-    slot = _get_slot()
+    slot=None 时用请求感知解析器（后台线程无请求上下文回落默认槽）；
+    显式传 slot 供后台扫描线程钉住指定账号（期权费率 failover 用）。"""
+    if slot is None:
+        if not _SLOTS or not _DEFAULT_KEY:
+            if _GET_SLOT is None:
+                return {}
+        slot = _get_slot()
     if slot is None or slot.status != 'online' or slot.client is None or slot.client.api is None:
         return {}
     seen = []
@@ -563,7 +565,7 @@ def optchain_main_page():
         cls = e['side']
         q = opt_qmap.get(sym) or {}
         ex_date = entry.get('exercise')
-        t = option_greeks.annualized_t(ex_date) if ex_date else None
+        t = option_greeks.annualized_t_trading(ex_date) if ex_date else None
 
         opt_price = q.get('last')
         _base = q.get('pre_settlement') or q.get('pre_close') or 0
@@ -725,7 +727,7 @@ def optchain_atm_page():
     rows = []
     for e in atm_entries:
         S, K, ex = e['S'], e['K'], e['exercise']
-        t = option_greeks.annualized_t(ex)
+        t = option_greeks.annualized_t_trading(ex)
         for side, key in (('call', 'csym'), ('put', 'psym')):
             sym = e[key]
             q = opt_qmap.get(sym, {})
@@ -800,7 +802,7 @@ def optchain_vix_page():
     ranked = []
     for e in atm_entries:
         S, K, ex = e['S'], e['K'], e['exercise']
-        t = option_greeks.annualized_t(ex)
+        t = option_greeks.annualized_t_trading(ex)
         ivs = []
         for side, key in (('call', 'csym'), ('put', 'psym')):
             sym = e[key]
@@ -1002,7 +1004,7 @@ def optchain_filter_page():
                 intrinsic = option_greeks.compute_intrinsic_value(rm['S'], rm['K'], rm['side'].upper())
                 rm['intrinsic'] = intrinsic
                 rm['time_value'] = option_greeks.compute_time_value(last, intrinsic) if last is not None else None
-                t = option_greeks.annualized_t(rm['exercise'])
+                t = option_greeks.annualized_t_trading(rm['exercise'])
                 if t > 0:
                     g = option_greeks.compute_greeks(rm['S'], rm['K'], r, option_greeks.DEFAULT_VOL, t, rm['side'].upper())
                     rm['delta'] = g['delta'] if g else None

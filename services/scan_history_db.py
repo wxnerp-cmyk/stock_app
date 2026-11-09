@@ -9,10 +9,34 @@
 import json
 import time
 import uuid
+import threading
 import traceback
 from datetime import datetime, timedelta
 
 from services import futures_db
+
+
+def _row_display_name(sym, real):
+    """[2026-11-04] 库读路径的行名称, 与内存实时行同口径(scan_engine._symbol_display_name:
+    主连=品种中文+主连月份, 子合约=中文+码)。
+
+    旧逻辑只走 futures_db.option_underlying_name(期权标的专用), 对 KQ.m@SHFE.sp /
+    KQ.m@CFFEX.TS 等主连代码返回空 -> 实时 tab 落库回读的行显示原始代码(用户实锤)。
+    scan_engine 对本模块是函数内懒加载, 运行期反向引用无循环导入。"""
+    try:
+        from services import scan_engine as _se
+        nm = _se._symbol_display_name(sym or "", real or "")
+        if nm and nm not in (sym, real):
+            return nm
+    except Exception:
+        pass
+    try:
+        nm = futures_db.option_underlying_name(real) or futures_db.option_underlying_name(sym)
+        if nm and nm not in (sym, real):
+            return nm
+    except Exception:
+        pass
+    return real or sym or "-"
 
 
 _CREATE_TABLE_SQL = """
@@ -45,12 +69,112 @@ CREATE TABLE IF NOT EXISTS t_scan_signal_history (
 """
 
 
+# 🔴 [2026-10-20 21:00] 业务唯一键(补数/监控并行 + 重复补判的幂等地基)。
+#   背景(用户诉求): "补充发现有重复的, 就不补充, 意味着监控已经补进去了" ——
+#     补扫线程与实时监控会判定同一根 bar(停机重启/多账户并行补数时必然发生),
+#     原表只有 PRIMARY(id) + 普通索引, save_scan_signals 是裸 INSERT,
+#     同一信号会被写成多行(前端重复弹窗/复盘条数虚高)。
+#   口径: (period, symbol, rule_id, signal_type, trigger_time) 唯一。
+#     - 不含 real_symbol: 换月后同一根 bar 重新落库算"同一信号"(主连口径), 不重复出行;
+#     - 不含 side/batch_id/scan_time: 同一规则同一根 bar 的方向/批次本就唯一;
+#     - rule_id/trigger_time 可空: MySQL 唯一索引视 NULL 互不相等, 空值行不去重
+#       (历史遗留的极少数无 trigger_time 信号, 属可接受损耗)。
+_ADD_UNIQUE_SQL = ("ALTER TABLE t_scan_signal_history "
+                   "ADD UNIQUE KEY uk_sig (period, symbol, rule_id, signal_type, trigger_time)")
+# 存量重复行清理(保留每组最小 id); MySQL 多表 DELETE 不支持 LIMIT, 用派生表绕开
+# "不能在同一语句中引用目标表" 的限制, 每轮限量分批删, 避免大表长时间锁表。
+# 🔴 [2026-10-20 实锤修正] 旧形状(五列自连接 t1 JOIN t2 + 外层 id IN 包装)在
+#   DELETE 目标表同时出现在子查询里时被优化器绑定成相关求值: LIMIT 5000 实际只
+#   匹配 337 行(独立 SELECT 同形状实锤), 清理"假完成"后 ALTER 必挂 1062, 自愈
+#   永远建不上唯一键。新形状: 重复组键物化成派生表 d(与目标表不同名, 无自连接
+#   混淆), 连接条件全部等值 + t1.id > d.min_id, 实测 LIMIT 10 精确删 10 行。
+# 🔴 派生表里显式加 `rule_id IS NOT NULL AND trigger_time IS NOT NULL`:
+#   GROUP BY 会把 NULL 键归为一组, 而唯一键把 NULL 视为互不相等(不去重)——
+#   两者口径必须一致, 否则误删全 NULL 键历史信号(不可逆)。等值连接本身也
+#   永不匹配 NULL, 双保险。新写入已把 None 归一成 ""(见 save_scan_signals)。
+_DEDUP_SQL = """
+    DELETE FROM t_scan_signal_history
+    WHERE id IN (
+        SELECT * FROM (
+            SELECT t1.id FROM t_scan_signal_history t1
+            JOIN (
+                SELECT period, symbol, rule_id, signal_type, trigger_time, MIN(id) AS min_id
+                FROM t_scan_signal_history
+                GROUP BY period, symbol, rule_id, signal_type, trigger_time
+                HAVING COUNT(*) > 1 AND rule_id IS NOT NULL AND trigger_time IS NOT NULL
+            ) d
+              ON t1.period = d.period AND t1.symbol = d.symbol
+             AND t1.signal_type = d.signal_type
+             AND t1.rule_id = d.rule_id
+             AND t1.trigger_time = d.trigger_time
+             AND t1.id > d.min_id
+            LIMIT %s
+        ) _tmp
+    )
+"""
+
+
+# 🔴 [2026-10-20] 唯一键自愈守卫: save_scan_signals 每次调用都走 ensure_table ->
+#   _ensure_unique_key, 重启后首批落库会多个周期线程同时撞上"索引未建" -> 并发跑
+#   ALTER/清理互相 1062 拖慢全体落库。非阻塞锁: 只有一个线程执行清理+建索引,
+#   其它线程直接返回(它们的 INSERT 不被任何东西挡住, 无需等待)。
+_UK_LOCK = threading.Lock()
+
+
+def _ensure_unique_key(cur):
+    """给信号表加唯一键 uk_sig; 存量有重复行则先分批清理(保留最小 id)再建。
+
+    幂等: 已存在直接返回; 并发下别的连接先建好 -> 1061 视为成功。
+    任何失败都只打印不抛出 —— 唯一键是"锦上添花"的去重层, 落库主路径
+    还有 scan_store._existing_keys 的事先去重兜底, 不能因为它挡住写库。
+    """
+    try:
+        cur.execute("SHOW INDEX FROM t_scan_signal_history WHERE Key_name=%s", ("uk_sig",))
+        if cur.fetchone():
+            return
+    except Exception as e:
+        print(f"[scan_history] 唯一键检查失败(跳过): {e}")
+        return
+    if not _UK_LOCK.acquire(blocking=False):
+        return                      # 别的线程正在清理/建索引, 本线程无需等待
+    try:
+        try:
+            cur.execute(_ADD_UNIQUE_SQL)
+            print("[scan_history] 已加唯一键 uk_sig(period,symbol,rule_id,signal_type,trigger_time)")
+            return
+        except Exception as e:
+            msg = str(e)
+            if "1061" in msg or "Duplicate key name" in msg:
+                return                  # 并发下别的连接已建好
+            if "1062" not in msg and "Duplicate entry" not in msg:
+                print(f"[scan_history] 加唯一键失败(忽略, 不影响写入): {e}")
+                return
+        # 1062 = 存量重复行 -> 先清理再建
+        print("[scan_history] 信号表存在重复行, 开始分批清理(保留每组最小 id)...")
+        try:
+            total = 0
+            for _i in range(200):       # 分批上限: 200 x 5000 = 100 万行, 足够
+                cur.execute(_DEDUP_SQL, (5000,))
+                n = cur.rowcount or 0
+                total += n
+                if n < 5000:
+                    break
+            if total:
+                print(f"[scan_history] 重复行清理完成: 删除 {total} 行")
+            cur.execute(_ADD_UNIQUE_SQL)
+            print("[scan_history] 重复行清理后已加唯一键 uk_sig")
+        except Exception as e:
+            print(f"[scan_history] 清理重复行/加唯一键失败(忽略, 不影响写入): {e}")
+    finally:
+        _UK_LOCK.release()
+
+
 def _get_conn():
     return futures_db.get_connection()
 
 
 def ensure_table():
-    """幂等建表 + 追加阈值/算子列(旧表兼容)。
+    """幂等建表 + 追加阈值/算子列(旧表兼容) + 业务唯一键(幂等去重)。
 
     关键: 必须先设较短的 lock_wait_timeout —— MySQL 元数据锁等待默认长达 1 年,
     若此处直接 ALTER 遇上锁会【永久卡死后台写线程】(2026-08-31 事故: 线程泄漏 +
@@ -86,6 +210,8 @@ def ensure_table():
                 except Exception as e:
                     print(f"[scan_history] 补列 {col} 失败: {e}")
                     raise
+            # 🔴 [2026-10-20 21:00] 唯一键(幂等地基): 失败不影响写库, 故单独 try
+            _ensure_unique_key(cur)
         conn.commit()
     except Exception as e:
         # 不要静默吞掉: 建表/补列失败后续 INSERT 还会报 Unknown column, 打印以便定位。
@@ -143,7 +269,10 @@ def save_scan_signals(scan_result):
                     signal_json = "{}"
                 rows.append((
                     batch_id, scan_time, period, symbol, real_symbol, side,
-                    sig.get("type", ""), sig.get("rule_id", ""), sig.get("name", ""),
+                    # 🔴 [2026-10-20 21:00] None -> "" 归一: signal_type/rule_id 是唯一键
+                    #   组成列, 显式 None 会绕开唯一索引(NULL 互不相等)导致去不住重;
+                    #   且 signal_type 列是 NOT NULL, None 在严格模式直接报错。
+                    sig.get("type") or "", sig.get("rule_id") or "", sig.get("name") or "",
                     trigger_time,
                     close_price if close_price is not None else None,
                     change if change is not None else None,
@@ -157,8 +286,12 @@ def save_scan_signals(scan_result):
     if not rows:
         return 0
 
+    # 🔴 [2026-10-20 21:00] INSERT IGNORE: 命中唯一键 uk_sig 的重复信号静默跳过
+    #   ("补充发现有重复的, 就不补充")。实时监控/盘内补扫/多账户补数会判定同一根 bar,
+    #   靠这一行保证库里同一信号只有一条。pymysql 的 executemany 会把本句改写成
+    #   多行 VALUES 单条发送, 重复行逐行跳过、不影响同批其他行。
     sql = """
-        INSERT INTO t_scan_signal_history
+        INSERT IGNORE INTO t_scan_signal_history
             (batch_id, scan_time, period, symbol, real_symbol, side, signal_type,
              rule_id, rule_name, trigger_time, close_price, `change`, change_pct,
              zero_line, zero_distance, threshold, op, description, signal_json)
@@ -169,7 +302,7 @@ def save_scan_signals(scan_result):
         with conn.cursor() as cur:
             cur.executemany(sql, rows)
         conn.commit()
-        return cur.rowcount
+        return cur.rowcount      # INSERT IGNORE 下 = 真正插入的行数(重复行不计)
     except Exception as e:
         print(f"[scan_history] 写入失败: {e}\n{traceback.format_exc()}")
         return 0
@@ -247,7 +380,7 @@ def query_history(start=None, end=None, period=None, symbol=None, side=None,
                     d[k] = d[k].strftime("%Y-%m-%d %H:%M")
                 except Exception:
                     pass
-        d["display_name"] = futures_db.option_underlying_name(d.get("real_symbol")) or futures_db.option_underlying_name(d.get("symbol")) or d.get("real_symbol") or d.get("symbol") or "-"
+        d["display_name"] = _row_display_name(d.get("symbol"), d.get("real_symbol"))
         out.append(d)
     return {"total": total, "rows": out}
 
@@ -309,12 +442,46 @@ def query_session_signals(start=None, end=None, period=None, limit=3000):
     return out
 
 
+def max_trigger_time_since(start_s, periods=None):
+    """返回 scan_time >= start_s 的信号里最大的 trigger_time(可按周期过滤)。
+
+    [2026-10-29] 供补扫闸门的"分钟覆盖性判定"用: 判断今天分钟信号的落库进度
+    是否覆盖到当前应有的位置(进程中途死过再拉起时, 盘中空白+尾盘零星落库,
+    旧口径"有落库就跳过"会被骗过)。MAX 聚合走 idx_scan_time 范围扫, 毫秒级。
+    trigger_time 列为 ISO 文本, 字典序=时间序, MAX 语义正确。
+    """
+    sql = "SELECT MAX(trigger_time) FROM t_scan_signal_history WHERE scan_time >= %s"
+    args = [start_s]
+    if periods:
+        sql += " AND period IN (%s)" % ",".join(["%s"] * len(periods))
+        args.extend(periods)
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, args)
+            row = cur.fetchone()
+            return row[0] if row else None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def query_range_signals(start=None, end=None, period=None, side=None, limit=5000,
-                        need_order=True, by_scan_time=False):
+                        need_order=True, by_scan_time=False,
+                        trigger_start=None, trigger_end=None):
     """按时间范围取信号(含 period / display_name / signal 对象), 供「当天」视图与历史列表合并展示。
 
     与 query_history 的差别: 返回还原后的 signal 对象(前端实时表格需要 signals数组);
     与 query_session_signals 的差别: 额外返回 period 与 display_name, 支持 side 过滤。
+
+    [2026-11-09] trigger_start / trigger_end: 额外按【信号所属 bar 的时间】(trigger_time)
+    过滤。start/end 过滤的是 scan_time(落库时间), 两者不是一回事 —— 补扫/回扫历史 K 线
+    窗口时, 历史 bar 的信号会以"今天落库"的身份写进来(11-09 实锤: 一条 bar_time=
+    11-02 14:00 的铁矿石 15m 死叉在 11-09 10:48 落库, scan_time=今天)。当天视图只按
+    scan_time 查就会把这种上一交易日的信号当成今天的显示出来, 而前端分钟级只显示
+    HH:MM, 用户看到的就是一个"还没到的 14:00"。默认 None = 旧行为不变。
 
     need_order=False(2026-10-09 新增): 只需"有没有/取少量任意行"时关掉排序。
     表已78 万行、当天可达 20 万, 而 `ORDER BY trigger_time` 用不上 idx_period_trigger
@@ -348,6 +515,18 @@ def query_range_signals(start=None, end=None, period=None, side=None, limit=5000
     if side:
         where.append("side = %s")
         params.append(side)
+    # [2026-11-09] 当天视图专用: 只认 bar 时间落在当前交易日内的信号(见函数注释)。
+    # 与上面的 scan_time 窗口是 AND 关系; 仍走 idx_scan_time 做范围扫, 回表再过滤。
+    if trigger_start:
+        dt = _parse_dt(trigger_start)
+        if dt:
+            where.append("trigger_time >= %s")
+            params.append(dt)
+    if trigger_end:
+        dt = _parse_dt(trigger_end)
+        if dt:
+            where.append("trigger_time <= %s")
+            params.append(dt)
 
     w = " AND ".join(where)
     # 排序键优先级: by_scan_time(走 idx_scan_time 逆序, 无filesort) > need_order(原 trigger_time)
@@ -393,9 +572,7 @@ def query_range_signals(start=None, end=None, period=None, side=None, limit=5000
             "trigger_time": tt,
             "close_price": r[5], "change": r[6], "change_pct": r[7],
             "signal_type": r[8], "rule_name": r[9],
-            "display_name": (futures_db.option_underlying_name(real)
-                             or futures_db.option_underlying_name(sym)
-                             or real or sym or "-"),
+            "display_name": _row_display_name(sym, real),
             "signal": sig,
         })
     return out

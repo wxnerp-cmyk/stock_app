@@ -7,6 +7,17 @@
 2. 加载模板恢复为完整的扫描配置。
 3. 支持重命名与删除。
 
+🔴 [2026-10-27 用户裁定] 模板按用户隔离:
+  * t_scan_template 加 owner 列(存网关登录名 uname); 存量老模板一次性迁移归 'admin';
+  * 列表/保存/上移/删除/加载 按 owner 隔离(上移/下移只在用户自己的模板内重排,
+    不动其他用户模板的 priority);
+  * 后台自动监控口径不变(monitor_rules / monitor_rules_by_symbol / monitor_products /
+    monitor_periods 仍读【全部用户模板并集】全局监控) —— 用户裁定原文:
+    "监控是监控所有的, 然后根据用户的模板不同, 传回不同数据罢了";
+    数据层隔离由 api_scan_templates 的 user_templates(owner 过滤) -> 前端模板下拉/
+    并集视图自然实现;
+  * owner=None/'' 时为本地开发(无网关令牌)路径: 列表返回全部, 行为与隔离前一致。
+
 模板 JSON 结构示例：
 {
   "name": "MACD超短",
@@ -29,13 +40,18 @@ CREATE TABLE IF NOT EXISTS t_scan_template (
     template_json JSON NOT NULL,
     is_default TINYINT(1) DEFAULT 0,
     priority INT NOT NULL DEFAULT 0,
+    owner VARCHAR(64) NOT NULL DEFAULT '',
     create_time DATETIME DEFAULT NOW(),
     update_time DATETIME DEFAULT NOW(),
     INDEX idx_name (name),
     INDEX idx_default (is_default),
-    INDEX idx_priority (priority)
+    INDEX idx_priority (priority),
+    INDEX idx_owner (owner)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
+
+# 存量模板迁移归属(2026-10-27 用户裁定: 归 admin)
+_LEGACY_OWNER = "admin"
 
 
 def _get_conn():
@@ -43,7 +59,7 @@ def _get_conn():
 
 
 def ensure_table():
-    """幂等建表 + 补齐 priority 列（老表兼容）。"""
+    """幂等建表 + 补齐 priority/owner 列（老表兼容）。"""
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
@@ -55,8 +71,41 @@ def ensure_table():
         _ensure_priority_col(conn)
     except Exception as e:
         print(f"[scan_template] ensure priority col fail: {e}")
+    try:
+        _ensure_owner_col(conn)
+    except Exception as e:
+        print(f"[scan_template] ensure owner col fail: {e}")
     finally:
         conn.close()
+
+
+def _ensure_owner_col(conn):
+    """老表没有 owner 列时安全补列, 并把存量模板一次性迁移归 admin(2026-10-27 用户裁定)。
+    迁移只在补列那一次执行 —— 之后 owner='' 的新行(本地无令牌写入)不会被误改。"""
+    migrated = False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET SESSION lock_wait_timeout=5")
+            cur.execute(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_schema=DATABASE() AND table_name='t_scan_template' AND column_name='owner'"
+            )
+            if cur.fetchone()[0] == 0:
+                cur.execute(
+                    "ALTER TABLE t_scan_template ADD COLUMN owner VARCHAR(64) NOT NULL DEFAULT '', "
+                    "ADD INDEX idx_owner (owner)"
+                )
+                conn.commit()
+                migrated = True
+            if migrated:
+                cur.execute(
+                    "UPDATE t_scan_template SET owner=%s WHERE owner='' ", (_LEGACY_OWNER,)
+                )
+                conn.commit()
+                print(f"[scan_template] 存量模板已迁移归属 -> {_LEGACY_OWNER}")
+    except Exception as e:
+        conn.rollback()
+        raise e
 
 
 def _ensure_priority_col(conn):
@@ -76,9 +125,11 @@ def _ensure_priority_col(conn):
         raise e
 
 
-def list_templates():
-    """返回所有用户保存的模板(含 periods/rules/products 完整配置)。
+def list_templates(owner=None):
+    """返回用户保存的模板(含 periods/rules/products 完整配置)。
 
+    [2026-10-27] owner 给定时只返回该用户的模板(隔离口径);
+    owner=None 时返回全部(后台聚合/本地开发兼容)。
     排序：优先级高者在前(priority DESC)；优先级相同则后创建(更新时间新)的在前。
     即“级别高的、后创建的放前面”。
     rules 按各模板保存时的 enabled 标记, 前端可据此构建条件并集; products 空数组=全市场。
@@ -87,10 +138,18 @@ def list_templates():
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, name, is_default, priority, update_time, template_json "
-                "FROM t_scan_template ORDER BY priority DESC, create_time DESC"
-            )
+            if owner:
+                cur.execute(
+                    "SELECT id, name, is_default, priority, update_time, template_json, owner "
+                    "FROM t_scan_template WHERE owner=%s "
+                    "ORDER BY priority DESC, create_time DESC",
+                    (owner,)
+                )
+            else:
+                cur.execute(
+                    "SELECT id, name, is_default, priority, update_time, template_json, owner "
+                    "FROM t_scan_template ORDER BY priority DESC, create_time DESC"
+                )
             rows = cur.fetchall()
     finally:
         conn.close()
@@ -118,6 +177,7 @@ def list_templates():
             "periods": body.get("periods", []),
             "rules": body.get("rules", []),
             "products": body.get("products") or [],
+            "owner": row[6] or "",
         })
     return out
 
@@ -488,13 +548,13 @@ def monitor_periods():
 
 
 def load_template(tid):
-    """按 ID 加载完整模板配置。"""
+    """按 ID 加载完整模板配置。[2026-10-27] 返回体带 owner(归属校验在 API 层)。"""
     ensure_table()
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, name, template_json, is_default FROM t_scan_template WHERE id = %s",
+                "SELECT id, name, template_json, is_default, owner FROM t_scan_template WHERE id = %s",
                 (int(tid),)
             )
             row = cur.fetchone()
@@ -510,16 +570,18 @@ def load_template(tid):
         "id": row[0],
         "name": row[1],
         "is_default": bool(row[3]),
+        "owner": row[4] or "",
         "periods": body.get("periods", []),
         "rules": body.get("rules", []),
         "products": body.get("products") or [],
     }
 
 
-def save_template(name, periods, rules, products=None, tid=None, is_default=False, priority=None):
+def save_template(name, periods, rules, products=None, tid=None, is_default=False, priority=None, owner=None):
     """保存模板。tid 存在则更新，否则新增。priority 仅在显式传入时使用。
 
     products: 品种白名单列表，如 ["CZCE.MA", "SHFE.rb"]。空列表表示不限制（监控全部）。
+    [2026-10-27] 新增模板写入 owner(网关登录名); 更新时不改归属(归属校验在 API 层)。
     """
     ensure_table()
     if not name:
@@ -554,8 +616,8 @@ def save_template(name, periods, rules, products=None, tid=None, is_default=Fals
                     cur.execute("SELECT COALESCE(MAX(priority),0) FROM t_scan_template")
                     pri = int(cur.fetchone()[0]) + 1
                 cur.execute(
-                    "INSERT INTO t_scan_template (name, template_json, is_default, priority) VALUES (%s, %s, %s, %s)",
-                    (name, body, 1 if is_default else 0, pri)
+                    "INSERT INTO t_scan_template (name, template_json, is_default, priority, owner) VALUES (%s, %s, %s, %s, %s)",
+                    (name, body, 1 if is_default else 0, pri, str(owner or ""))
                 )
                 affected = cur.lastrowid
         conn.commit()
@@ -567,9 +629,12 @@ def save_template(name, periods, rules, products=None, tid=None, is_default=Fals
         conn.close()
 
 
-def move_template(tid, direction):
+def move_template(tid, direction, owner=None):
     """上移/下移模板（direction='up'|'down'）。
 
+    [2026-10-27] owner 给定时只在【该用户自己的模板】内重排: 取该用户模板当前占用的
+    priority 值集合(降序), 按用户内新序重新赋值 —— 其他用户模板的 priority 完全不动。
+    owner=None 时保持旧行为(全局重排, 本地开发兼容)。
     实现：取出当前按 (priority DESC, create_time DESC) 排序的全部 id，
     把目标 id 与相邻项交换位置后，按新顺序重排 priority（越靠前 priority 越大），
     从而保证“级别高的、后创建的放前面”的排序稳定生效。
@@ -580,9 +645,16 @@ def move_template(tid, direction):
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT id FROM t_scan_template ORDER BY priority DESC, create_time DESC"
-            )
+            if owner:
+                cur.execute(
+                    "SELECT id FROM t_scan_template WHERE owner=%s "
+                    "ORDER BY priority DESC, create_time DESC",
+                    (owner,)
+                )
+            else:
+                cur.execute(
+                    "SELECT id FROM t_scan_template ORDER BY priority DESC, create_time DESC"
+                )
             ids = [r[0] for r in cur.fetchall()]
         if tid not in ids:
             return {"ok": False, "error": "模板不存在"}
@@ -591,14 +663,28 @@ def move_template(tid, direction):
         if j < 0 or j >= len(ids):
             return {"ok": True}  # 已在顶端/底端，无需移动
         ids[i], ids[j] = ids[j], ids[i]
-        n = len(ids)
         with conn.cursor() as cur:
-            for pos, tid2 in enumerate(ids):
-                # 越靠前 priority 越大 -> 排在最前
+            if owner:
+                # 用户内重排: 该用户模板占用的 priority 值按原降序取出, 按新序赋回
                 cur.execute(
-                    "UPDATE t_scan_template SET priority=%s, update_time=update_time WHERE id=%s",
-                    (n - pos, int(tid2))
+                    "SELECT priority FROM t_scan_template WHERE owner=%s ORDER BY priority DESC",
+                    (owner,)
                 )
+                pri_vals = [int(r[0]) for r in cur.fetchall()]
+                for pos, tid2 in enumerate(ids):
+                    if pos < len(pri_vals):
+                        cur.execute(
+                            "UPDATE t_scan_template SET priority=%s, update_time=update_time WHERE id=%s",
+                            (pri_vals[pos], int(tid2))
+                        )
+            else:
+                n = len(ids)
+                for pos, tid2 in enumerate(ids):
+                    # 越靠前 priority 越大 -> 排在最前
+                    cur.execute(
+                        "UPDATE t_scan_template SET priority=%s, update_time=update_time WHERE id=%s",
+                        (n - pos, int(tid2))
+                    )
             conn.commit()
         return {"ok": True}
     except Exception as e:
@@ -611,15 +697,23 @@ def move_template(tid, direction):
         conn.close()
 
 
-def delete_template(tid):
-    """删除指定模板。"""
+def delete_template(tid, owner=None):
+    """删除指定模板。[2026-10-27] owner 给定时仅删除该用户的模板(防越权)。"""
     ensure_table()
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM t_scan_template WHERE id = %s", (int(tid),))
+            if owner:
+                cur.execute(
+                    "DELETE FROM t_scan_template WHERE id = %s AND owner = %s",
+                    (int(tid), str(owner))
+                )
+            else:
+                cur.execute("DELETE FROM t_scan_template WHERE id = %s", (int(tid),))
             affected = cur.rowcount
         conn.commit()
+        if owner and affected == 0:
+            return {"ok": False, "error": "模板不存在或无权删除"}
         return {"ok": True, "deleted": affected}
     except Exception as e:
         return {"ok": False, "error": str(e)}

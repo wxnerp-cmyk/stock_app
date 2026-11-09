@@ -232,9 +232,26 @@ def upsert_bars(symbol, period, rows):
         conn.close()
 
 
+# [2026-10-28] get_bars 内存缓存: 扫描引擎在判定/补数热路径对每个标的/周期高频读同一窗口,
+# 与日线指标预热一起把 t_kline_bar 并发读撑满, 单次读被拖到秒级(用户切到期货监控首屏卡 13~45s
+# 的根因之一)。仅缓存"最新窗口"(end_time=None, 判定所需); 历史窗口(end_time 指定)不缓存
+# (低频且 key 多)。5s TTL 对判定无实质影响(信号本就基于入库的定稿 bar, 且前端 2s 轮询)。
+_GETBARS_CACHE = {}
+_GETBARS_CACHE_LOCK = threading.Lock()
+_GETBARS_CACHE_TTL = 5.0
+
+
 def get_bars(symbol, period, count=300, end_time=None):
     """取最近 count 根定稿 bar(按 bar_time 升序)。end_time: 取该时刻之前(不含)。"""
     _ensure_schema_once()
+    ck = None
+    if end_time is None:
+        ck = (symbol, period, int(count))
+        now = time.time()
+        with _GETBARS_CACHE_LOCK:
+            e = _GETBARS_CACHE.get(ck)
+            if e is not None and now - e[1] < _GETBARS_CACHE_TTL and e[0] is not None:
+                return e[0]
     conn = _get_conn()
     try:
         cur = conn.cursor()
@@ -253,9 +270,18 @@ def get_bars(symbol, period, count=300, end_time=None):
     finally:
         conn.close()
     if not rows:
-        return None
-    df = pd.DataFrame(rows, columns=["bar_time", "open", "high", "low", "close", "volume"])
-    df = df.set_index("bar_time")
+        df = None
+    else:
+        df = pd.DataFrame(rows, columns=["bar_time", "open", "high", "low", "close", "volume"])
+        df = df.set_index("bar_time")
+    if ck is not None:
+        with _GETBARS_CACHE_LOCK:
+            _GETBARS_CACHE[ck] = (df, time.time())
+            # 规模控制: 超过 4000 条时清掉过期项, 防止历史窗口虽不缓存但缓存仍膨胀
+            if len(_GETBARS_CACHE) > 4000:
+                _now = time.time()
+                for _k in [k for k, v in _GETBARS_CACHE.items() if _now - v[1] >= _GETBARS_CACHE_TTL]:
+                    _GETBARS_CACHE.pop(_k, None)
     return df
 
 
@@ -456,6 +482,37 @@ def recompute_forward(symbol, period, from_time=None):
     return n, drift
 
 
+def _ind_gap_count(symbol, period):
+    """轻量查询: 该 (symbol, period) 的【bar 数】与【指标行数】。
+
+    🔴 [2026-10-20 性能 P0] 起因: calc_incremental 原实现为了判断"有无缺失行"，
+       先 get_bars(count=100000) + get_inds(count=100000, cols=['dif']) 各拉一次全窗
+       (实测 10 只 x 3600 根: 712ms + 531ms), 才在后面判断 `if not missing: return 0`
+       —— 即【绝大多数拍根本没有缺口, 却每拍每只白付 1.2 秒的两次全窗查询】。
+       实测生产 5m 一拍 87 只的 calc 段净耗时中位 6987ms/只, 而 _compute_ind_frame
+       只占其中 106ms —— 95% 的开销是这两次多余的查询。
+    优化: 先用一条 COUNT 查询比较两个行数, 相等即无缺口直接返回(只付一次极轻的 COUNT)。
+       行数不等时才走原来的全窗路径, 保证口径与行为不变。
+    返回 (bar_count, ind_count); 查询失败返回 (None, None) 由调用方回退全窗路径。
+    """
+    try:
+        conn = _get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM t_kline_bar WHERE symbol=%s AND period=%s",
+                        (symbol, period))
+            nb = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM t_kline_bar_ind WHERE symbol=%s AND period=%s",
+                        (symbol, period))
+            ni = cur.fetchone()[0]
+            cur.close()
+        finally:
+            conn.close()
+        return int(nb or 0), int(ni or 0)
+    except Exception:
+        return None, None
+
+
 def calc_incremental(symbol, period):
     """增量补算: 只为"表中尚无指标行"的已收盘 bar 计算指标并入库。
 
@@ -463,7 +520,15 @@ def calc_incremental(symbol, period):
     因为指标窗口需前序历史, 实现上取该 pair 的全部已收盘 bar 统一 compute_all 后
     只写"缺失的那些行" —— 计算是全窗的, 但写入是增量的, 且与整窗口径逐位一致。
     返回 (新增行数, 计算的bar 根数)。
+
+    🔴 [2026-10-20 性能 P0] 热路径快捷返回: 先用一次 COUNT 比较 bar 数与指标行数,
+       相等即【无缺口】直接返回, 省掉原本每拍都要付的两次全窗查询
+       (get_bars 712ms + get_inds 531ms, 实测见 _ind_gap_count docstring)。
+       口径与行为完全不变: 真正有缺口时仍走原来的全窗计算路径。
     """
+    nb, ni = _ind_gap_count(symbol, period)
+    if nb is not None and ni is not None and nb == ni:
+        return 0, nb
     df = get_bars(symbol, period, count=100000)
     if df is None or df.empty:
         return 0, 0
@@ -543,6 +608,30 @@ def refresh_coverage(symbol, period):
         conn.close()
 
 
+def has_bar(symbol, period, bar_time):
+    """该 (symbol, period) 是否已有这根 bar(按 bar_time 精确匹配)。
+
+    🔴 [2026-10-20 18:36] 补数幂等判据: 不能用 max_time 比较大小 ——
+       库里部分 day bar 的 bar_time 存的是【UTC】(实测 10-19 16:00 = 10-20 00:00 北京),
+       与天勤给的北京时间比较会误判"无新 bar", 导致永远写不进去。
+       按主键精确匹配才可靠。
+    """
+    try:
+        conn = _get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1 FROM t_kline_bar WHERE symbol=%s AND period=%s "
+                        "AND bar_time=%s LIMIT 1",
+                        (symbol, period, bar_time))
+            row = cur.fetchone()
+            cur.close()
+            return row is not None
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def list_coverage(period=None, gap_only=False):
     conn = _get_conn()
     try:
@@ -563,6 +652,42 @@ def list_coverage(period=None, gap_only=False):
         return rows
     finally:
         conn.close()
+
+
+def list_coverage_anchor():
+    """🔴 [2026-10-20 新增] 取 coverage 的"停机锚点"信息(每产品 x 每周期一行)。
+
+    用途(用户裁定): 判断"上一轮完结时间与本轮是否紧邻" —— 停机期间 coverage 不会被写入,
+    所以【最新的 updated_at】就是"服务最后一次活着"的时刻; 拿它与当前比较即可判断
+    需不需要补根数(不紧邻才补)。
+
+    与 list_coverage 的区别: 那个不 SELECT updated_at(热路径用, 列固定), 这个专门取时间锚点,
+    启动时调用一次即可, 不在热路径。
+    返回: {"rows": [{symbol, period, last_closed_time, updated_at}, ...],
+           "latest_updated_at": datetime|None, "latest_bar_time": datetime|None}
+    查询失败返回 {"rows": [], "latest_updated_at": None, "latest_bar_time": None}。
+    """
+    empty = {"rows": [], "latest_updated_at": None, "latest_bar_time": None}
+    try:
+        conn = _get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT symbol, period, last_closed_time, updated_at "
+                        "FROM t_kline_coverage")
+            cols = [c[0] for c in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            cur.close()
+        finally:
+            conn.close()
+        if not rows:
+            return empty
+        ups = [r.get("updated_at") for r in rows if r.get("updated_at") is not None]
+        bts = [r.get("last_closed_time") for r in rows if r.get("last_closed_time") is not None]
+        return {"rows": rows,
+                "latest_updated_at": max(ups) if ups else None,
+                "latest_bar_time": max(bts) if bts else None}
+    except Exception:
+        return empty
 
 
 def get_coverage(symbol, period):

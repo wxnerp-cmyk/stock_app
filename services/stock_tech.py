@@ -33,6 +33,7 @@ from services import indicators
 from services import ta_patterns
 from services import futures_kline
 from services import tx_kline   # 腾讯 HTTP K线兜底源(天勤不存在的标的, 如科创50)
+from services import futures_db  # [2026-10-28] 用户关注清单 t_tech_watch 落库
 
 
 # ===================== 全局状态 =====================
@@ -115,7 +116,10 @@ def _live_price(slot, symbol):
     """
     if _is_http_src(symbol):
         try:
-            return tx_kline.fetch_quote(symbol)
+            # 非阻塞(2026-10-23): 任意 age 先返缓存+后台刷新, 绝不在请求路径同步打腾讯 HTTP。
+            # 原同步取价即使缓存命中也要 ~0.5s(每次新建 TCP+TLS), 达不到毫秒级; 指数报价 ~3s
+            # 才变一拍, 返略旧值+后台刷新完全可接受。tq 源走推送缓存本就是非阻塞。
+            return tx_kline.fetch_quote(symbol, blocking=False)
         except Exception:
             return None, None
     if slot is None or getattr(slot, "client", None) is None:
@@ -153,6 +157,22 @@ _CACHE_TTL = 30.0
 # 上限(2026-09-15): cache_key 里含 MA/颈线/阈值/自定义价位/【指标参数】—— 用户每改一次参数就
 # 多出一批新键, 旧键再也不会命中。给个上限防内存长期膨胀: 超出时按写入时间淘汰最旧的 1/4。
 _CACHE_MAX = 1500
+# 负缓存时效(秒): 无权限/无数据等【错误】结果入缓存后多久过期重试。冷路径下若不缓存错误,
+# 前端会永远转圈(拿不到错误→一直"计算中"); 缓存太久又会让真·临时无数据钉死。取 8s 折衷。
+_NEG_TTL = 8.0
+
+
+def _json_safe(o):
+    """递归把 NaN/Infinity 换成 None, 杜绝 jsonify 产出非法 JSON。
+    2026-10-23: 候选指数(如 SSE.000905)冷算偶发算出 NaN/Infinity, Flask jsonify 默认不拦,
+    直接冲出非法 JSON -> 前端 r.json() 抛错显示"请求失败"(命中缓存后是干净值, 故偶发)。"""
+    if isinstance(o, dict):
+        return {k: _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, float):
+        return o if (o == o and o != float("inf") and o != float("-inf")) else None
+    return o
 
 
 def _cache_put(cache_key, res):
@@ -184,6 +204,12 @@ def _refresh_period_bg(slot, symbol, key, label, dur, cnt,
                                custom_levels, ind_params)
             if isinstance(r, dict) and not r.get("error"):
                 _cache_put(cache_key, r)
+            elif isinstance(r, dict) and r.get("error"):
+                # 负缓存(短时效): 错误结果也入缓存, 但把时间戳回拨, 使其 ~_NEG_TTL 后过期重试。
+                # 作用: 冷路径下前端能尽快看到"暂无数据"而不是永远"计算中"; 又不至于像成功结果钉 30s。
+                # (2026-10-26: 回拨基准改用有效 TTL —— 闭盘 600s 时错误结果仍 ~8s 过期, 不被放大)
+                with _CACHE_LOCK:
+                    _CACHE[cache_key] = (time.time() - (_effective_cache_ttl() - _NEG_TTL), r)
         except Exception:
             pass
         finally:
@@ -225,7 +251,63 @@ _preload_done = False
 _PRELOAD_QUEUE = collections.deque()
 _PRELOAD_SEEN = set()
 _PRELOAD_TS = {}          # 各标"默认参数"上次算完时间戳; 续热循环据此跳过仍在 TTL 内的标
-_PRELOAD_LOCK = threading.Lock()
+_PRELOAD_LAST_SIG = {}    # sym -> 源K线最后一根签名(bar_time,close,volume); 续热变更判定用(零降级优化)
+# 🔴 2026-10-23 死锁事故修复: 原为 threading.Lock()。worker 主循环在 440 行
+# `with _PRELOAD_LOCK:` 持有期内调用 _reseed_preload_queue(), 其内部(348 行)又
+# `with _PRELOAD_LOCK:` —— 同一线程对不可重入锁二次获取 = 永久自锁。实测后果:
+# 初始预热轮(20 标)一跑完 worker 必死锁, 且【永久持有 _PRELOAD_LOCK】, 导致
+# api_preload_priority(2624 行也抢这把锁)每次调用都挂住、泄漏 Flask 线程。
+# 故改 RLock(可重入): 嵌套获取合法, 该类 bug 从此无害。勿改回 Lock。
+_PRELOAD_LOCK = threading.RLock()
+# 续热节流(2026-10-23): 冷算非阻塞化后 compute_instrument 【立即返回】, 若续热仍按
+# _CACHE_TTL(30s) 判定"新鲜度", 会把每个标每 30s 重算一遍(20 标×6 周期/30s ≈ 40% techbg
+# 占空), GIL 压力直接推高每个用户请求的调度等待(实测 wall 200ms+ 里大头是这个)。
+# 改为: 续热只负责"别让数据凉透"——默认参数 payload 实际落库时间超过 300s 才重算;
+# 正在被看的标由【请求驱动的过期刷新】保 30s 新鲜(前端 500ms 轮询天然触发), 无需续热。
+_PRELOAD_REFRESH_MAX_AGE = 300.0
+_preload_idle_logged = False   # 续热空闲过渡只记一次, 避免每轮刷屏
+
+# ==================== 闭盘省 CPU 闸门(2026-10-26) ====================
+# 背景: 用户实机反馈"开了应用就卡, 闭盘后还卡"。排查: 期货监控/幻影/补扫线已有休市
+#   闸门(scan_store._is_trading_minute, 2026-10-22), 但 stocktech 线两处常驻计算漏了闸门:
+#   ① 续热保温循环每 300s 把全部标的×6 周期全量重算(24h 不停, 闭盘数据不变也照算);
+#   ② 页面开着时 _CACHE_TTL=30s 到期强制重算。
+# 口径: stocktech 页全是指数/股指(CFFEX 无夜盘), 故按 A 股日盘判定;
+#   工作日 09:15-11:30 / 12:55-15:10(含集合竞价与收盘固化的小缓冲)。周末恒闭市。
+# 效果: 闭盘时段 TTL 30s->600s、续热窗口 300s->3600s, 盘中自动恢复原值。
+#   首次预热不受影响(缓存空时照常预热, 打开页面仍秒出)。
+_ASK_OPEN1, _ASK_CLOSE1 = 9 * 60 + 15, 11 * 60 + 30
+_ASK_OPEN2, _ASK_CLOSE2 = 12 * 60 + 55, 15 * 60 + 10
+# 闭盘显式目标值(不用统一倍率, 避免 300*20=6000s 这类隐式结果):
+_OFF_SESSION_TTL = 600.0          # 闭盘请求过期判定(盘中 30s)
+_OFF_SESSION_PRELOAD_AGE = 3600.0  # 闭盘续热保温窗口(盘中 300s)
+
+
+def _astock_trading_now(now=None):
+    """A 股/股指日盘交易时段判定(含前后小缓冲)。now 参数供测试注入(可传 datetime)。"""
+    dt = now or datetime.now()
+    try:
+        if dt.weekday() >= 5:                       # 周六/周日
+            return False
+        hm = dt.hour * 60 + dt.minute
+        return (_ASK_OPEN1 <= hm < _ASK_CLOSE1) or (_ASK_OPEN2 <= hm < _ASK_CLOSE2)
+    except Exception:
+        return True                                  # 判定异常时按盘中处理(保守, 不改变原行为)
+
+
+def _off_session_scale():
+    """是否处于闭盘放宽态: True=盘中(原值), False=闭盘(用 _OFF_SESSION_* 显式值)。"""
+    return _astock_trading_now()
+
+
+def _effective_cache_ttl():
+    """请求路径过期判定用的有效 TTL(盘中 30s / 闭盘 600s)。"""
+    return _CACHE_TTL if _off_session_scale() else _OFF_SESSION_TTL
+
+
+def _preload_max_age():
+    """续热保温用的有效窗口(盘中 300s / 闭盘 3600s)。"""
+    return _PRELOAD_REFRESH_MAX_AGE if _off_session_scale() else _OFF_SESSION_PRELOAD_AGE
 # 前端默认首请求参数(必须与前端 MAP / INDC 默认值保持一致, 否则 cache_key 不同 -> 预热/预热命中失效):
 #   MA = '2,10,20,60'(MAP 默认); 指标 = INDC 默认(macd/kdj/boll/rsi 均非空)。
 _PRELOAD_DFLT_MA = [2, 10, 20, 60]
@@ -279,6 +361,64 @@ def _ensure_warm():
     return
 
 
+def _warm_slot_klines(slot, instruments):
+    """暖【单个在线账号 slot】的指定标的×全部周期 K 线订阅(会话级, 非缓存级)。
+
+    与 _warm_scan_klines 同一套 request_kline_obj + _kline_ready 口径, 但作用于任意在线账号。
+    目的: 用户切到该账号首次打开技术分析时, 其天勤会话已订阅好 K 线, 不再冷订阅(实测 8.5s)。
+    - tx 源标的(走腾讯 HTTP)不吃账号订阅 -> 直接跳过(账号无关);
+    - 无权限标的 request_kline_obj 抛异常 / 返回 None -> 跳过, 不毒化会话(权限预检拦截);
+    - 返回就绪对象数(仅用于日志观测)。"""
+    if slot is None or getattr(slot, "status", "") != "online" \
+            or getattr(slot, "client", None) is None:
+        return 0
+    from services import futures_kline as _fk
+    ok = 0
+    for inst in instruments:
+        sym = inst["symbol"]
+        if _is_http_src(sym):
+            continue
+        for _key, _label, dur, cnt in TECH_PERIODS:
+            try:
+                src_dur, src_cnt = _fk.kline_source_spec(sym, dur, cnt)
+                obj = slot.request_kline_obj(sym, src_dur, src_cnt)
+                if obj is None:
+                    continue
+                dl = time.time() + 12
+                while time.time() < dl and not slot._kline_ready(obj):
+                    time.sleep(0.2)
+                ok += 1
+            except Exception:
+                pass
+    return ok
+
+
+def _active_warm_users():
+    """需暖会话的账号用户名集合: 全部【在线】账号(含网关注入的 zcm), 仅排除已知 flaky 账号。
+
+    为什么暖"全部在线"而非"扫描+默认账号":
+    - 原方案只从 tq_accounts 库表挑默认账号, 但用户切换到的 zcm 是【网关注入】账号、根本不在库表里,
+      永远选不中 -> 切到 zcm 首次打开技术分析仍冷订阅天勤指数(实测 8.5s)。故直接按 _SLOTS 的在线
+      会话暖, zcm 自然被覆盖, 切任意在线账号都秒出。
+    - 另: 旧代码对 expiry 做 `exp > time.time()`(datetime vs float) 必抛 TypeError 被 except 吞掉,
+      导致 default_acct 恒为 "" -> 只剩扫描账号 -> "暖 0 账号会话", 暖账号功能整体失效。本版去掉该 DB 分支。
+    排除 cl13145803579: 该账号启动期有 45s 保护中止, 暖它每标要等满超时, 会把初始预热从 ~3min 拖到
+    7min+, 反而推迟其余账号暖会话完成。
+    返回空集合时(极端: 无在线账号)回退为全部在线(兜底, 不暖则全冷)。"""
+    EXCLUDE = {"cl13145803579"}
+    online = {getattr(s, "tq_user", "") for s in (_SLOTS or {}).values()
+              if getattr(s, "status", "") == "online"
+              and getattr(s, "client", None) is not None
+              and getattr(s, "tq_user", "") not in EXCLUDE}
+    online.discard("")
+    if not online:
+        # 兜底: 全部在线(不暖则全冷)
+        online = {getattr(s, "tq_user", "") for s in (_SLOTS or {}).values()
+                  if getattr(s, "status", "") == "online" and getattr(s, "tq_user", "")}
+        online.discard("")
+    return online
+
+
 def _is_default_cached(symbol):
     """默认参数(ma=2,10,20,60 + 空颈线/预设/自定义 + 默认阈值 + INDC 默认指标)下, 该标的日线周期是否已热。
     以 day 周期默认键为代理: 一次 compute_instrument 会把全部 6 周期都写缓存, 故 day 热≈全热。
@@ -299,10 +439,88 @@ def _is_default_cached(symbol):
         return _CACHE.get(_k) is not None
 
 
+def _discover_fut_months():
+    """发现全部股指期货月份合约, 纳入技术分析启动预热队列。
+
+    背景: 子合约(如 CFFEX.IC2612)此前【不在】预热范围, 只有前端打开过/有视图才上报,
+    故未触发过的子合约永远冷启动; 且冷订阅大周期(day/30m/60m 需下载 2000 根日线等)
+    在共享天勤连接被期货监控线(~360 订阅)占满时, 6s 页面就绪超时内下载不完 ->
+    持久\"暂无K线数据\"。指数在启动时就暖好所以不受影响。
+    修复: 启动时(连接相对空闲)一次性发现并预热全部月份合约, 打开任意子合约即秒出。
+    仅读 _FUT_MONTHS_CACHE(由 _list_fut_months 填, 1h TTL, 用独立短会话, 不占共享连接)。"""
+    global _FUT_MONTHS_DISCOVERED
+    if _FUT_MONTHS_DISCOVERED:
+        return _FUT_MONTHS_DISCOVERED
+    discovered = []
+    seen_prod = set()
+    for _prod, _pname in INDEX_FUT_PRODUCT.values():
+        if _prod in seen_prod:
+            continue          # 中证100/中证1000 同用 CFFEX.IM, 同一产品只查一次
+        seen_prod.add(_prod)
+        try:
+            _ids = _list_fut_months(_prod)
+        except Exception:
+            continue
+        _base = _prod.split(".")[-1]
+        for _cid in _ids:
+            try:
+                _ym = _cid.split(".")[-1][len(_base):]
+                _name = _pname + _ym
+            except Exception:
+                _name = _cid
+            discovered.append({"symbol": _cid, "name": _name})
+    if discovered:
+        print("[技术分析] 发现月份合约 %d 个, 纳入启动预热" % len(discovered), flush=True)
+    _FUT_MONTHS_DISCOVERED = discovered
+    return discovered
+
+
+def _discover_fut_months_for(products):
+    """发现【关注产品】旗下 CFFEX 月份合约(2026-10-28 起不再全量发现 4 产品, 只发现被关注的)。
+
+    复用 _list_fut_months 的 1h 缓存/负缓存/独立短会话机制; 产品名单来自关注清单。
+    """
+    out, seen_prod = [], set()
+    prod_by_idx = {idx: pr for idx, (pr, _pn) in INDEX_FUT_PRODUCT.items()}
+    pname_by_idx = {idx: pn for idx, (_pr, pn) in INDEX_FUT_PRODUCT.items()}
+    for idx in products:
+        pr = prod_by_idx.get(idx)
+        if not pr or pr in seen_prod:
+            continue
+        seen_prod.add(pr)
+        try:
+            ids = _list_fut_months(pr)
+        except Exception:
+            continue
+        base = pr.split(".")[-1]
+        pn = pname_by_idx.get(idx, base)
+        for cid in ids:
+            try:
+                ym = cid.split(".")[-1][len(base):]
+            except Exception:
+                ym = ""
+            out.append({"symbol": cid, "name": pn + ym})
+    return out
+
+
 def _build_preload_order():
-    """去重的有序预加载清单: LEFT(固定)首, 默认次, 候选末(与 _preload_tech_cache 原口径一致)。"""
+    """去重有序预加载清单(2026-10-28 关注清单口径):
+    LEFT(固定)首 -> 用户选择并集(无则回落默认前三个) -> 这些产品旗下的股指月份合约。
+
+    旧口径(DEFAULT+EXTRA 全部指数+全部月份合约)废弃 —— 用户裁定后台只监控用户选择的产品。
+    """
     seen, order = set(), []
-    for it in (DEFAULT_INSTRUMENTS[0:1] + DEFAULT_INSTRUMENTS[1:] + EXTRA_INDEX_INSTRUMENTS):
+    prods = _watch_scope_products()
+    name_by_sym = {}
+    for it in (DEFAULT_INSTRUMENTS + EXTRA_INDEX_INSTRUMENTS):
+        name_by_sym[it["symbol"]] = it["name"]
+    for s in prods:
+        if s in seen:
+            continue
+        seen.add(s)
+        order.append({"symbol": s, "name": name_by_sym.get(s, s)})
+    # 关注产品旗下的股指月份合约: 按需发现(打开子合约秒出, 不再冷订阅大周期被共享连接饿死)
+    for it in _discover_fut_months_for(prods):
         s = it["symbol"]
         if s in seen:
             continue
@@ -312,7 +530,8 @@ def _build_preload_order():
 
 
 def _reseed_preload_queue():
-    """续热用: 把全部已知标的重新入队; 循环体对仍在 TTL 内的标会跳过, 不重复算、不抢 GIL。"""
+    """续热用: 把全部已知标的重新入队; 循环体对仍在 _PRELOAD_REFRESH_MAX_AGE 内的标会跳过, 不重复算、不抢 GIL。
+    锁约定: 内部会获取 _PRELOAD_LOCK; 因该锁是 RLock, 调用方(worker 主循环)已持有时可安全重入。"""
     order = _build_preload_order()
     with _PRELOAD_LOCK:
         _PRELOAD_QUEUE.clear()
@@ -325,10 +544,61 @@ def _reseed_preload_queue():
             _PRELOAD_QUEUE.append(it)
 
 
+def _default_cache_age(symbol):
+    """该标"默认参数"日线周期 payload 在 _CACHE 里的年龄(秒); 没有返回 None。
+
+    与 _is_default_cached 同一把 8 段键。2026-10-23: 冷算非阻塞化后 _PRELOAD_TS 是
+    "发起时点"而非"完成时点", 据此判新鲜会把还没落库的标误判为热 -> 续热静默空转。
+    改读 _CACHE 真实写入时间(compute_instrument 命中即代表已落库)。
+    """
+    _thr_sig = ";".join("%s:%s,%s" % (k, v[0], v[1])
+                        for k, v in sorted((parse_thresholds("") or {}).items()))
+    _ind_sig = ind_params_from_args(_PRELOAD_DFLT_IND).get("sig", "")
+    _k = "%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, "day", ",".join(map(str, _PRELOAD_DFLT_MA)),
+                                      "", "", _thr_sig, "", _ind_sig)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(_k)
+    if hit is None:
+        return None
+    return time.time() - hit[0]
+
+
 def _preload_sym_fresh(sym):
-    """该标"默认参数"缓存是否仍在 TTL 内(续热循环据此跳过, 省 GIL)。"""
-    ts = _PRELOAD_TS.get(sym)
-    return ts is not None and (time.time() - ts) < _CACHE_TTL
+    """该标"默认参数"payload 是否仍够新(续热循环据此跳过, 省 GIL)。
+
+    2026-10-23: 判定基准从 _PRELOAD_TS(发起时点) 改为 _CACHE 真实落库时间(完成时点),
+    阈值从 _CACHE_TTL(30s) 放宽到 _PRELOAD_REFRESH_MAX_AGE(300s): 续热只防"数据凉透",
+    活跃标的新鲜度由请求驱动的过期刷新保证(见 _PRELOAD_REFRESH_MAX_AGE 注释)。
+    """
+    age = _default_cache_age(sym)
+    # 2026-10-26: 窗口动态化 —— 盘中 300s, 闭盘 3600s(数据不变时段续热不再每 5 分钟全量重算)
+    return age is not None and age < _preload_max_age()
+
+
+def _preload_source_sig(sym, slot):
+    """取该标源K线(日线源)最后一根签名 (bar_time, close, volume), 供续热变更判定。
+
+    返回 None 表示取不到(含 http 源无持久对象) -> 调用方回落'照常重算'(绝不赌)。
+    用途: 续热循环对 age>=300s 的标, 先比源K线最后一根是否自上次重算后变化; 未变则跳过
+    重算(省CPU)。活跃标的数据一动(日线形成_bar 的收盘/成交量变)即判定为变化->重算(往往比
+    300s更及时); 休眠标/午休跳过的是'重算一份相同数据', 数据值本身不变 -> 不影响任何数据速度。
+    """
+    if _is_http_src(sym) or slot is None:
+        return None
+    try:
+        from services import futures_kline as _fk
+        _day = next((p for p in TECH_PERIODS if p[0] == "day"), None)
+        if _day is None:
+            return None
+        src_dur, src_cnt = _fk.kline_source_spec(sym, _day[2], _day[3])
+        obj = slot._kline_cache.get((sym, src_dur, src_cnt, None))
+        if obj is None:
+            return None
+        last = obj.iloc[-1]
+        return (str(last["datetime"]), float(last["close"]),
+                float(last.get("volume", 0) or 0))
+    except Exception:
+        return None
 
 
 def _preload_tech_cache():
@@ -364,6 +634,7 @@ def _preload_worker():
     与 _warm_scan_klines 同口径先等默认账号 Slot 在线; 天勤源标的等 K 线对象就绪再算。"""
     import time as _t
     global _preload_done
+    global _preload_idle_logged
     slot = None
     for _ in range(60):  # 等扫描账号上线(最多 ~180s)
         slot = _get_slot_for_scan("")
@@ -380,17 +651,36 @@ def _preload_worker():
     _day = next((p for p in TECH_PERIODS if p[0] == "day"), None)
     _ok = 0
     _prev_computed = 0
+    _last_slot_snap = 0.0
+    _warm_slots = []
     while True:
+        # 暖账号会话快照每 30s 刷新: 只取"扫描账号 + 默认账号"(见 _active_warm_users),
+        # 切到默认账号首次打开技术分析都秒出, 不再冷订阅天勤 K 线(实测 zcm 会话冷订阅 8.5s)。
+        if _t.time() - _last_slot_snap > 30:
+            _warm_users = _active_warm_users()
+            _warm_slots = [s for s in (_SLOTS or {}).values()
+                           if getattr(s, "tq_user", "") in _warm_users
+                           and getattr(s, "status", "") == "online"
+                           and getattr(s, "client", None) is not None]
+            _last_slot_snap = _t.time()
         with _PRELOAD_LOCK:
             if not _PRELOAD_QUEUE:
-                # 续热: 队列空不退出, 重新入队全部已知标的; 循环体对仍在 TTL 内的标会跳过。
+                # 续热: 队列空不退出, 重新入队全部已知标的; 循环体对仍在
+                # _PRELOAD_REFRESH_MAX_AGE 内的标会跳过(见该常量注释)。
                 _reseed_preload_queue()
                 if not _PRELOAD_QUEUE:
                     _t.sleep(5)
                     continue
-                # 上一轮若没算任何标(默认参数缓存全在 TTL 内) => 缓存已热, 休眠避免空转抢 GIL
+                # 上一轮若没算任何标(默认参数 payload 全在保温窗口内) => 缓存已热,
+                # 休眠避免空转抢 GIL; 只记一次空闲日志, 证明续热循环存活(不刷屏)。
                 if _prev_computed == 0:
+                    if not _preload_idle_logged:
+                        print("[技术分析] 续热空闲: 全部 %d 标数据均在 %ds 内, 转低频保温"
+                              % (len(_PRELOAD_QUEUE), int(_preload_max_age())), flush=True)
+                        _preload_idle_logged = True
                     _t.sleep(3)
+                else:
+                    _preload_idle_logged = False
                 _prev_computed = 0
             it = _PRELOAD_QUEUE.popleft()
         sym = it["symbol"]
@@ -399,14 +689,26 @@ def _preload_worker():
         if _preload_sym_fresh(sym):
             _t.sleep(0.05)
             continue
+        # ★ 变更驱动(2026-11-02 优化, 零降级): age>=300s 的标, 先比源K线最后一根是否自上次重算后变化。
+        #   未变 -> 跳过重算(省CPU); 活跃标的数据一动(日线形成_bar 收盘/量变)即判定变化->重算(往往比300s更及时);
+        #   休眠标/午休跳过的是"重算一份相同数据", 数据值本身不变 -> 不影响任何数据速度/新鲜度。
+        #   拿不准则(_sig 取不到)一律照常重算(永不赌), 最坏情况=当前行为, 绝不更慢。
+        _sig = _preload_source_sig(sym, slot)
+        _last_sig = _PRELOAD_LAST_SIG.get(sym)
+        if _sig is not None and _last_sig is not None and _sig == _last_sig:
+            _PRELOAD_LAST_SIG[sym] = _sig
+            _t.sleep(0.05)
+            continue
         try:
             # 用户正在冷算该标 => 跳过, 交给用户请求填充(避免双算抢 GIL)
             with _USER_REQ_LOCK:
                 if sym in _USER_COLD:
                     _t.sleep(0.4)
                     continue
+            # 天勤源: 先做"扫描账号"K 线就绪预检(避免缓存空值); 但即便扫描账号未就绪也不跳过整标 ——
+            # 仍暖其余在线账号会话, 并用能成功的账号兜底补算缓存(见下), 避免某账号瞬时不就绪把整标冷挂。
+            _scan_ok = True
             if not _is_http_src(sym):
-                # 天勤源: 必须等其日线 K 线对象数据就绪再算(否则缓存空值)
                 from services import futures_kline as _fk
                 if _day is not None:
                     src_dur, src_cnt = _fk.kline_source_spec(sym, _day[2], _day[3])
@@ -426,24 +728,49 @@ def _preload_worker():
                                 break
                             _t.sleep(0.3)
                     if obj is None:
-                        print("[技术分析] 预加载跳过(天勤源 K 线不可用/无权限): %s" % sym, flush=True)
-                        _t.sleep(0.4)
+                        print("[技术分析] 预加载跳过(扫描账号 K 线不可用/无权限): %s" % sym, flush=True)
+                        _scan_ok = False
+                    else:
+                        _dl = _t.time() + 15
+                        while _t.time() < _dl and not slot._kline_ready(obj):
+                            _t.sleep(0.3)
+                        if not slot._kline_ready(obj):
+                            print("[技术分析] 预加载跳过(扫描账号 K 线 15s 未就绪): %s" % sym, flush=True)
+                            _scan_ok = False
+            # 缓存填充: 扫描账号就绪 → 用扫描账号算; 否则用第一个能成功的在线账号兜底, 不让整标冷挂。
+            if _scan_ok:
+                compute_instrument(slot, sym, nm, _PRELOAD_DFLT_MA, [], [],
+                                   parse_thresholds(""), [], ind_params_from_args(_PRELOAD_DFLT_IND))
+            else:
+                for wslot in _warm_slots:
+                    if wslot is slot:
                         continue
-                    _dl = _t.time() + 15
-                    while _t.time() < _dl and not slot._kline_ready(obj):
-                        _t.sleep(0.3)
-                    if not slot._kline_ready(obj):
-                        print("[技术分析] 预加载跳过(天勤源 K 线 15s 未就绪): %s" % sym, flush=True)
-                        _t.sleep(0.4)
-                        continue
-            # 必须与【前端默认首请求】参数完全一致(MA=MAP 默认 2,10,20,60; 指标=INDC 默认值),
-            # 否则 cache_key 不同 -> 预热缓存永不被前端命中, 每次首开都冷算(曾导致"打开等 1 分钟")。
-            compute_instrument(slot, sym, nm, _PRELOAD_DFLT_MA, [], [],
-                               parse_thresholds(""), [], ind_params_from_args(_PRELOAD_DFLT_IND))
+                    try:
+                        compute_instrument(wslot, sym, nm, _PRELOAD_DFLT_MA, [], [],
+                                           parse_thresholds(""), [], ind_params_from_args(_PRELOAD_DFLT_IND))
+                        break
+                    except Exception:
+                        pass
+            # 暖【其余在线账号】会话(天勤源逐账号订阅; tx 源账号无关已跳过) —— 切到任意在线账号
+            # 首次打开技术分析都秒出, 不再冷订阅天勤 K 线(实测 zcm 会话冷订阅 8.5s)。
+            # 注意: 不能改用 compute_instrument 代劳, 它会按账号无关缓存短路返回、暖不到会话。
+            _warmed = 0
+            if not _is_http_src(sym):
+                for wslot in _warm_slots:
+                    if wslot is slot:
+                        continue  # 扫描账号已由上面 compute + main.startup_poll 暖过
+                    try:
+                        _warmed += _warm_slot_klines(wslot, [it])
+                    except Exception:
+                        pass
             _PRELOAD_TS[sym] = _t.time()
+            if _sig is not None:
+                _PRELOAD_LAST_SIG[sym] = _sig
             _ok += 1
             _prev_computed += 1
-            print("[技术分析] 预加载完成: %s %s" % (sym, nm), flush=True)
+            print("[技术分析] 预加载完成: %s %s (扫描%s, 暖 %d 账号会话, %d 对象)"
+                  % (sym, nm, "OK" if _scan_ok else "跳过",
+                     len([s for s in _warm_slots if s is not slot]), _warmed))
         except Exception as _e:
             print("[技术分析] 预加载单标异常 %s: %s" % (sym, str(_e)[:80]), flush=True)
         # 让路: 有用户请求活跃时多睡, 避免饿死行情泵/前端/收盘补扫
@@ -458,17 +785,22 @@ def _preload_worker():
 #   10-14: "形态总数放在技术分析后面显示, 即使用户在别的模块也能看到总数";
 #   10-17: "这两个地方的数量要一样啊。应该是把这个数字作为一个公共方法里的计算值,
 #           两边操作…取值的地方(模块后面的数字/顶上/右下角)调接口直接取这个值"。
-# 故确立【单一数据源】架构:
-#   - 唯一计算方法 = _pat_total_refresh()(服务端常驻, 5s 一拍, 纯内存读 _CACHE 零计算);
-#   - 唯一取值口 = GET /api/pattern_total(返回 total + rows 明细);
-#   - 三处展示全部调它: 网关导航徽标(20s 轮询) / 页面顶栏徽标(5s) / 右下角悬浮球(5s);
-#   - 页面本地 patCheck 只做【新增检测/未读/响铃】, 不再自己算总数(历史事故: 页面自己算
-#     导致徽章 45 vs 页面 12 双口径, 见 2026-10-17 记忆)。
+#   10-27: 【口径回改】用户裁定技术分析页顶栏徽标/悬浮球/预警明细 = 当前选中产品的
+#           主连+子合约形态数累加(随选择变动), 由页面本地 patPageRows/patPageTotal 计算;
+#           本服务端聚合仅剩【网关左侧导航徽标】一个消费方(跨模块全局总数口径)。
+# 故架构如下:
+#   - 计算方法 = _pat_total_refresh()(服务端常驻, 5s 一拍, 纯内存读 _CACHE 零计算);
+#   - 取值口 = GET /api/pattern_total(返回 total + rows 明细), 仅导航徽标调用(20s 轮询);
+#   - 技术分析页本地 patCheck 每拍(500ms)重算页面口径总数并渲染徽标/悬浮球/明细,
+#     同时做【新增检测/未读/响铃】。
 # 月份合约(股指期货)只在技术分析页打开期间才进缓存, 用【粘滞计数】_PAT_LAST 保留
 # 其最后一次值, 避免用户切到别的模块时总数跳水; 指数本身由预热 worker 持续保温, 恒 Live。
 _PAT_TOTAL = {"total": 0, "ts": 0.0, "ready": 0, "scope": 0, "rows": []}
 _PAT_TOTAL_LOCK = threading.Lock()
-_PAT_LAST = {}                      # symbol -> 最近一次形态数(粘滞, 只增不清零)
+_PAT_LAST = {}                      # symbol -> {"d": 归属日(YYYY-MM-DD), "n": 形态数}
+                                     # 粘滞(2026-10-22 起带日期): 月份合约离开页面后
+                                     # 保留其最后一次计数, 避免总数跳水; 仅当日有效,
+                                     # 昨日值不得复活(用户裁定"当前没有就是没有")
 _PAT_WORKER_STARTED = False
 
 
@@ -501,22 +833,156 @@ def _pat_default_key(symbol, period):
         symbol, period, ",".join(map(str, _PRELOAD_DFLT_MA)), "", "", _thr_sig, "", _ind_sig)
 
 
-def _pat_scope_symbols():
-    """聚合范围 = 默认 6 指数 + 候选 11 指数 + 各指数旗下股指期货月份合约(仅缓存里已有的)。"""
+# ==================== 用户关注清单(2026-10-28 用户裁定: 选择入库, 后台只监控并集) ====================
+# 用户想法(10-28): "用户选择后, 你就缓存到数据库, 你只监控数据库这些产品的主连和子合约, 会不会更快些"。
+# 问答裁定:
+#   - 实施: 后台预热/续热/形态聚合范围从固定 33 标(默认6+候选11指数+全部股指月份合约)缩为
+#     【所有用户选择产品的并集】(+各产品旗下股指月份合约);
+#   - 导航徽标 = 当前登录用户自己选的产品形态数(与页面顶栏同口径, X-Gw-Token 解 uname 过滤);
+#   - 新用户/从未上报: 回落 = 左栏固定上证指数 + 右栏默认前三个(上证50/沪深300/中证1000)。
+# 选择仍存 localStorage(页面即时生效), 变化时同步 POST 入库; 页面加载时 localStorage 有旧选择
+# 则迁移入库, 没有则从库恢复(换设备/清缓存不丢)。旧 33 标全量预热口径(10-26)就此退役。
+_WATCH_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS t_tech_watch ("
+    " id INT AUTO_INCREMENT PRIMARY KEY,"
+    " username VARCHAR(64) NOT NULL,"
+    " product_symbol VARCHAR(64) NOT NULL,"
+    " updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"
+    " UNIQUE KEY uk_user_prod (username, product_symbol)"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+)
+_watch_tbl_ready = False
+_WATCH_CACHE = {"prods": None, "ts": 0.0}     # 全用户并集缓存(30s), 写入后失效
+_WATCH_TTL = 30.0
+_WATCH_LOCK = threading.Lock()
+
+
+def _gw_uname():
+    """从网关 X-Gw-Token 解当前登录名(同 futures_kline._current_owner 口径, 本地无令牌=None)。"""
+    try:
+        token = request.headers.get("X-Gw-Token", "")
+        if not token or "." not in token:
+            return None
+        import base64 as _b64
+        payload = json.loads(_b64.urlsafe_b64decode(token.split(".", 1)[0]))
+        return str(payload.get("uname") or "").strip() or None
+    except Exception:
+        return None
+
+
+def _watch_ensure_table():
+    global _watch_tbl_ready
+    if _watch_tbl_ready:
+        return True
+    try:
+        conn = futures_db.get_connection()
+        cur = conn.cursor()
+        cur.execute(_WATCH_TABLE_SQL)
+        conn.commit()
+        cur.close()
+        conn.close()
+        _watch_tbl_ready = True
+        return True
+    except Exception as _e:
+        print("[技术分析] t_tech_watch 建表失败(暂用回落范围): %s" % str(_e)[:120], flush=True)
+        return False
+
+
+def _watch_default_products():
+    """新用户/库中无任何选择时的回落范围(用户 10-28 裁定: 左栏固定 + 右栏默认前三个)。"""
+    return [it["symbol"] for it in DEFAULT_INSTRUMENTS[0:4]]
+
+
+def _watch_union_products():
+    """所有用户选择的产品并集(缓存 30s); 无任何行/表不可用 -> None(调用方回落默认)。"""
+    now = time.time()
+    with _WATCH_LOCK:
+        if _WATCH_CACHE["prods"] is not None and now - _WATCH_CACHE["ts"] < _WATCH_TTL:
+            return _WATCH_CACHE["prods"]
+    if not _watch_ensure_table():
+        return None
+    try:
+        conn = futures_db.get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT product_symbol FROM t_tech_watch")
+        rows = [r[0] for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+    except Exception as _e:
+        print("[技术分析] 读取关注清单失败(暂用回落范围): %s" % str(_e)[:120], flush=True)
+        return None
+    _valid = {it["symbol"] for it in TAB_POOL} | {DEFAULT_INSTRUMENTS[0]["symbol"]}
+    prods = [p for p in rows if p in _valid]
+    with _WATCH_LOCK:
+        _WATCH_CACHE["prods"] = prods
+        _WATCH_CACHE["ts"] = now
+    return prods
+
+
+def _watch_scope_products():
+    """后台监控/聚合的产品范围 = 左栏固定 + (用户选择并集 | 回落默认前三个)。"""
+    prods = [DEFAULT_INSTRUMENTS[0]["symbol"]]          # LEFT 恒在监控
+    rows = _watch_union_products()
+    if rows:
+        for p in rows:
+            if p not in prods:
+                prods.append(p)
+    else:
+        for p in _watch_default_products():
+            if p not in prods:
+                prods.append(p)
+    return prods
+
+
+def _watch_products_for(owner):
+    """某用户自己选择的产品(无身份/无选择/库异常 -> None, 调用方回落)。"""
+    if not owner:
+        return None
+    if not _watch_ensure_table():
+        return None
+    try:
+        conn = futures_db.get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT product_symbol FROM t_tech_watch WHERE username=%s ORDER BY id", (owner,))
+        rows = [r[0] for r in cur.fetchall()]
+        cur.close()
+        conn.close()
+        return rows or None
+    except Exception:
+        return None
+
+
+def _watch_invalidate():
+    with _WATCH_LOCK:
+        _WATCH_CACHE["prods"] = None
+        _WATCH_CACHE["ts"] = 0.0
+
+
+def _scope_symbols_for_products(prods):
+    """产品(指数)清单 -> 监控符号: 产品本身 + 其股指月份合约(仅 _FUT_MONTHS_CACHE 已有的,
+    不在此触发新天勤会话 —— 会话按需发现属预热线程职责)。"""
     syms, seen = [], set()
-    for it in (DEFAULT_INSTRUMENTS + EXTRA_INDEX_INSTRUMENTS):
-        if it["symbol"] not in seen:
-            seen.add(it["symbol"])
-            syms.append(it["symbol"])
-    # 月份合约只从 _FUT_MONTHS_CACHE 取(页面打开过才有); 未缓存的产品不在此触发查询,
-    # 不给天勤添短期会话 —— 月份计数靠粘滞值延续(技术分析页打开期间会自然刷新)。
-    for _prod, _pname in INDEX_FUT_PRODUCT.values():
-        for m in ((_FUT_MONTHS_CACHE.get(_prod) or {}).get("months") or []):
-            s = m.get("symbol") if isinstance(m, dict) else m
-            if s and s not in seen:
-                seen.add(s)
-                syms.append(s)
+    prod_by_idx = {idx: pr for idx, (pr, _pn) in INDEX_FUT_PRODUCT.items()}
+    for p in prods:
+        if p not in seen:
+            seen.add(p)
+            syms.append(p)
+        cffex = prod_by_idx.get(p)
+        if cffex:
+            for m in ((_FUT_MONTHS_CACHE.get(cffex) or {}).get("months") or []):
+                s = m.get("symbol") if isinstance(m, dict) else m
+                if s and s not in seen:
+                    seen.add(s)
+                    syms.append(s)
     return syms
+
+
+def _pat_scope_symbols():
+    """聚合范围(2026-10-28 关注清单口径) = 用户选择产品并集(回落默认前三个)的主连 + 其股指月份合约。
+
+    旧口径(默认6+候选11+全部月份合约, 33标)废弃: 用户裁定"只监控数据库里用户选择的产品"。
+    """
+    return _scope_symbols_for_products(_watch_scope_products())
 
 
 def _pat_sym_name(sym):
@@ -535,34 +1001,84 @@ def _pat_sym_name(sym):
     return sym
 
 
-def _pat_total_refresh():
-    """聚合一轮形态总数 + 明细(纯内存读缓存, 无网络无计算)。返回总数。
+def _pat_entry_fresh(res):
+    """缓存结果里的数据是否属于【当前交易日】。
 
-    这是全系统【唯一】的形态总数计算方法(用户 10-17 裁定"公共方法里的计算值"):
-    导航徽标 / 页面顶栏徽标 / 悬浮球 / 预警明细全部由它经 GET /api/pattern_total 取数,
-    任何一侧都不再自行计算, 从根上消除双口径。
+    2026-10-22 用户裁定: "当前没有就是没有" —— 形态总数不能把昨收盘算出的形态,
+    挂到今早开盘前的徽标上(用户实见: 开盘前徽标就显示 81)。
+    为什么不能按缓存写入时间判: _preload_worker 的续热循环在非交易时段照常重算
+    (数据不变=昨收盘), 写入时间戳一直是新的, 内容却停在上一交易日; 故必须按
+    【结果内最新K线时间 _last_bar】判归属日。
+    无 _last_bar 字段时放行(兼容升级过渡期旧缓存): 续热循环会在 TTL 内自然换新,
+    不至于误清零。
     """
+    try:
+        lb = (res or {}).get("_last_bar")
+        if not lb:
+            return True
+        return datetime.strptime(str(lb)[:10], "%Y-%m-%d").date() == datetime.now().date()
+    except Exception:
+        return True
+
+
+def _pat_count_symbol(sym, _today):
+    """单标的跨周期形态数(默认参数键缓存求和, 与 _pat_total_refresh 同口径)。
+
+    只统计属于【当前交易日】的缓存(见 _pat_entry_fresh, 10-22 裁定"当前没有就是没有")。
+    该标的所有周期都无缓存返回 None(区别于"有缓存但 0 个形态")。
+    """
+    cnt = None
+    for key, _label, _dur, _cnt in TECH_PERIODS:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(_pat_default_key(sym, key))
+        if hit is not None:
+            _res = hit[1]
+            if _pat_entry_fresh(_res):
+                cnt = (cnt or 0) + _pat_count_period(_res)
+            else:                  # 数据非当日(昨收盘/假日): 该周期按 0 计
+                cnt = (cnt or 0) + 0
+    return cnt
+
+
+def _pat_aggregate(symbols, _today=None):
+    """对任意符号清单聚合形态总数(纯内存读 _CACHE)。返回 (total, ready, rows)。"""
+    if _today is None:
+        _today = datetime.now().strftime("%Y-%m-%d")
     total, ready = 0, 0
     rows = []
-    for sym in _pat_scope_symbols():
-        cnt = None
-        for key, _label, _dur, _cnt in TECH_PERIODS:
-            with _CACHE_LOCK:
-                hit = _CACHE.get(_pat_default_key(sym, key))
-            if hit is not None:
-                cnt = (cnt or 0) + _pat_count_period(hit[1])
-        if cnt is not None:            # 有缓存(哪怕 0 个形态) -> 刷新粘滞值
-            _PAT_LAST[sym] = cnt
+    for sym in symbols:
+        cnt = _pat_count_symbol(sym, _today)
+        if cnt is None:            # 无缓存(如月份合约离开页面后): 粘滞值仅当日有效
+            _st = _PAT_LAST.get(sym)
+            cnt = (_st.get("n") if isinstance(_st, dict) and _st.get("d") == _today else 0)
+        else:                      # 有缓存(哪怕 0 个形态) -> 刷新粘滞值(带当日日期)
+            _PAT_LAST[sym] = {"d": _today, "n": cnt}
             ready += 1
-        else:                          # 无缓存(如月份合约离开页面后): 保留粘滞值
-            cnt = _PAT_LAST.get(sym, 0)
         total += cnt
         if cnt > 0:
             rows.append({"sym": sym, "name": _pat_sym_name(sym), "n": cnt})
     rows.sort(key=lambda r: (-r["n"], r["sym"]))
+    return total, ready, rows
+
+
+def _pat_total_refresh():
+    """聚合一轮形态总数 + 明细(纯内存读缓存, 无网络无计算)。返回总数。
+
+    2026-10-28 起范围=关注清单(用户选择并集, 回落默认前三个), 不再是固定 33 标;
+    网关导航徽标按登录用户过滤(见 api_pattern_total), 本快照主要服务无令牌(本地开发)
+    与"用户尚无选择"的回落场景。2026-10-27 页面本地口径(选中产品主连+子合约)不变。
+
+    2026-10-22 用户裁定"当前没有就是没有": 只统计数据属于【当前交易日】的缓存
+    (见 _pat_entry_fresh) —— 昨收盘/节假日的数据一律按 0 计; 开盘后新 K 线进来
+    自动恢复。粘滞值 _PAT_LAST 同步改为带日期 {"d": 归属日, "n": 数量}, 避免
+    昨日的粘滞值在今日被复活(月份合约离开页面后的保留仅限当日有效)。
+    """
+    _today = datetime.now().strftime("%Y-%m-%d")
+    symbols = _pat_scope_symbols()
+    total, ready, rows = _pat_aggregate(symbols, _today)
     with _PAT_TOTAL_LOCK:
         _PAT_TOTAL.update({"total": total, "ts": time.time(),
-                           "ready": ready, "scope": len(_PAT_LAST), "rows": rows})
+                           "ready": ready, "scope": len(symbols), "rows": rows})
     return total
 
 
@@ -586,12 +1102,34 @@ def start_pat_total_worker():
 
 
 def api_pattern_total():
-    """GET /stocktech/api/pattern_total —— 形态总数【唯一取值口】(单一数据源)。
+    """GET /stocktech/api/pattern_total —— 形态总数取值口(导航徽标消费)。
 
-    返回 _pat_total_refresh() 的聚合快照: total = 形态总数, rows = 各标的明细
-    (按数量降序, 供悬浮球/顶栏点开的预警面板直接渲染)。
-    三处展示共用它: 网关导航徽标 / 页面顶栏徽标 / 右下角悬浮球 —— 永远同一个数。
+    [2026-10-28 关注清单] 网关请求(带 X-Gw-Token)按【当前登录用户自己选择的产品】聚合
+    (主连+其股指月份合约, 与页面顶栏同口径) —— 用户裁定"徽标=我自己选的产品"。
+    该用户尚无选择时回落全局快照(= 所有用户选择并集/默认前三个的聚合, 5s 一拍常驻刷新)。
+    无令牌(本地直连开发)也走全局快照。页面在打开期间仍以 postMessage 同步的页面本地值为优先。
+
+    返回: total = 形态总数, rows = 各标的明细(按数量降序), scope_mode = user/global。
     """
+    owner = _gw_uname()
+    if owner:
+        prods = _watch_products_for(owner)
+        if prods:
+            # 左栏固定上证指数恒计入, 与页面 syms=[LEFT]+RIGHT 口径一致
+            _prods = [DEFAULT_INSTRUMENTS[0]["symbol"]] + [p for p in prods if p != DEFAULT_INSTRUMENTS[0]["symbol"]]
+            syms = _scope_symbols_for_products(_prods)
+            total, ready, rows = _pat_aggregate(syms)
+            return jsonify({
+                "ok": True,
+                "total": int(total),
+                "ready": int(ready),
+                "scope": len(syms),
+                "age": 0,
+                "updated_at": datetime.now().strftime("%H:%M:%S"),
+                "rows": rows,
+                "scope_mode": "user",
+                "owner": owner,
+            })
     with _PAT_TOTAL_LOCK:
         snap = dict(_PAT_TOTAL)
         rows = list(snap.get("rows") or [])
@@ -609,7 +1147,52 @@ def api_pattern_total():
         "age": age,
         "updated_at": upd,
         "rows": rows,
+        "scope_mode": "global",
     })
+
+
+def api_watch():
+    """GET/POST /stocktech/api/watch —— 用户关注产品清单(2026-10-28 选择入库)。
+
+    GET  : 返回当前登录用户选择的产品(无令牌按 __local__; 无选择 products=[]);
+           页面在 localStorage 缺失时据此恢复(换设备/清缓存不丢)。
+    POST : body {"products":[sym,...]} 整体替换该用户的选择(仅接受 TAB_POOL 内产品);
+           写库后失效并集缓存, 并把新选择插到预加载队列队首(复用 preload_priority 通道)。
+    """
+    owner = _gw_uname() or "__local__"
+    if request.method == "GET":
+        rows = _watch_products_for(owner) or []
+        return jsonify({"ok": True, "products": rows, "owner": owner})
+    body = request.get_json(silent=True) or {}
+    req = body.get("products") or []
+    if not isinstance(req, list):
+        req = [req]
+    valid = {it["symbol"] for it in TAB_POOL}
+    prods = []
+    for s in req:
+        s = str(s or "").strip()
+        if s in valid and s not in prods:
+            prods.append(s)
+    if not prods:
+        return jsonify({"ok": False, "msg": "products 为空或不合法(须为右栏候选指数)"})
+    if not _watch_ensure_table():
+        return jsonify({"ok": False, "msg": "数据库不可用, 未能保存关注清单"})
+    try:
+        conn = futures_db.get_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM t_tech_watch WHERE username=%s", (owner,))
+        cur.executemany(
+            "INSERT IGNORE INTO t_tech_watch(username, product_symbol) VALUES (%s, %s)",
+            [(owner, p) for p in prods])
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        return jsonify({"ok": False, "msg": "写入失败: %s" % str(e)[:120]})
+    _watch_invalidate()
+    # 新选择立即插队预热(后台并集 30s 缓存刷新前的快速通道)
+    pushed = _preload_priority_push(prods)
+    return jsonify({"ok": True, "products": prods, "owner": owner, "pushed": pushed})
 
 
 # ===================== 指标补充 =====================
@@ -1292,6 +1875,28 @@ def _bar_time_labels(df, fmt):
         return None
 
 
+def _last_bar_dt(df):
+    """取最后一根K线的【北京时间】(naive datetime); 取不到返回 None。
+
+    供形态总数徽标的"当日新鲜度"判定用(2026-10-22 用户裁定: 当前没有就是没有)。
+    dtype 分流规则与 _bar_time_labels 逐字同源: 天勤源=UTC 纳秒整数须 _dt_local,
+    腾讯源=已是北京时间的 naive datetime64 直接用 —— 千万别对 datetime64 套 _dt_local
+    (naive 被当 UTC 再 +8h, 腾讯源 10:15 会变 18:15, 2026-09-17 实测踩坑)。
+    """
+    try:
+        s = df["datetime"]
+        tail = s.iloc[-1:]
+        if pd.api.types.is_numeric_dtype(s):
+            dl = futures_kline._dt_local(tail)        # 天勤: UTC 纳秒
+        else:
+            dl = pd.to_datetime(tail)                 # 腾讯: 已是北京时间
+            if getattr(dl.dt, "tz", None) is not None:
+                dl = dl.dt.tz_convert("Asia/Shanghai")
+        return dl.iloc[0].to_pydatetime()
+    except Exception:
+        return None
+
+
 def _gap_bar_label(df, i, duration):
     """缺口所在 K 线的时间标签(日线 %m-%d / 分钟 %m-%d %H:%M)。取不到返回空串。
 
@@ -1795,8 +2400,14 @@ def compute_period(slot, symbol, period_key, label, duration, count,
                                [x for x in levels if x.get("group") == "BOLL"],
                                cur, atr14=_atr14, dates=_dlabels, level_series=level_series)
 
+    _lbdt = _last_bar_dt(df)
     return {
         "label": label,
+        # [2026-10-22] 本周期数据里【最新一根K线】的北京时间(naive datetime 字符串)。
+        # 用途: 形态总数徽标的"当日新鲜度"判定 —— 续热循环在非交易时段照常用昨收盘
+        # 数据重算, 缓存写入时间戳是新的但内容不是当日的; 徽标按此字段判断数据归属日,
+        # 非当日不计形态(用户 2026-10-22 裁定: "当前没有就是没有")。
+        "_last_bar": _lbdt.strftime("%Y-%m-%d %H:%M:%S") if _lbdt else None,
         "last": _round(cur),
         # 2026-09-11: 前收/涨跌额必须由后端直接下发。前端曾用"两位小数的 change_pct"反推涨跌额
         # (last-last/(1+pct/100)), 舍入误差被放大: 上证指数 3888.11 由 pct=-1.18 反推得 -46.43,
@@ -2243,6 +2854,16 @@ def compute_instrument(slot, symbol, name, user_ma_periods, neckline_levels, pre
     if DEBUG_TIMING:
         print("[TECHDBG] %s live_price=%.1fms -> %s" % (
             symbol, (time.perf_counter() - _tl0) * 1000, live_last), flush=True)
+    # 是否为"默认参数请求"(键与预热默认键一致): 是则 warm-stale 跳过后台重算(见下方过期分支)。
+    # 默认标的数据新鲜度由续热线程(300s)保证, 实时价始终由 live_price 覆盖, 跳过重算不影响正确性,
+    # 仅解决"打开页面时 6 标的×6 周期=36 个过期命中全触发 _refresh_period_bg, 挤满仅 2 worker 的
+    # 后台线程池吃满 GIL, 把请求线程拖慢到串行 ~11s"。非默认参数(改 MA/颈线/预设/指标/自定义价位)
+    # 仍走原 bg 路径, 避免改参数不生效。
+    _dflt_ind_sig = ind_params_from_args(_PRELOAD_DFLT_IND).get("sig", "")
+    _is_default_tech_req = (user_ma_periods == _PRELOAD_DFLT_MA
+                            and not neckline_levels and not preset_points
+                            and not custom_levels and not (user_thresholds or {})
+                            and _ind_sig == _dflt_ind_sig)
     for key, label, dur, cnt in TECH_PERIODS:
         cache_key = "%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, key, ",".join(map(str, user_ma_periods)),
                                                 ",".join(map(str, neckline_levels[:6])),
@@ -2253,20 +2874,23 @@ def compute_instrument(slot, symbol, name, user_ma_periods, neckline_levels, pre
         if hit is not None:
             res = hit[1]
             # 过期: 立即返回旧值(价格字段随后被实时价覆盖), 重算丢后台 —— 请求永不等计算
-            if (time.time() - hit[0]) >= _CACHE_TTL:
-                _refresh_period_bg(slot, symbol, key, label, dur, cnt,
-                                   user_ma_periods, neckline_levels, preset_points,
-                                   user_thresholds, cache_key, custom_levels, ip)
+            # (2026-10-26: 判定改用有效 TTL —— 盘中 30s, 闭盘 600s, 数据不变时段不再空转重算)
+            if (time.time() - hit[0]) >= _effective_cache_ttl():
+                # warm-stale 跳过冗余 bg 重算(仅默认参数请求): 见上方 _is_default_tech_req 注释。
+                # 自定义/非预热标仍走原 bg 刷新, 不影响改参数生效。
+                if not _is_default_tech_req:
+                    _refresh_period_bg(slot, symbol, key, label, dur, cnt,
+                                       user_ma_periods, neckline_levels, preset_points,
+                                       user_thresholds, cache_key, custom_levels, ip)
         else:
-            # 冷启动(无缓存): 只能同步算一次, 之后即走缓存
-            res = compute_period(slot, symbol, key, label, dur, cnt,
-                                 user_ma_periods, neckline_levels, preset_points, user_thresholds,
-                                 custom_levels, ip)
-            if res.get("error"):
-                out["errors"][key] = res["error"]
-            else:
-                # 仅缓存成功结果, 避免"暂无K线数据"等失败被缓存 30s 毒化后续请求
-                _cache_put(cache_key, res)
+            # 冷启动(无缓存): 【绝不同步算】。同步算单只可达 11s+(候选指数/无预热 K 线),
+            # 会把请求阻塞到几十秒(用户 2026-10-23 要求毫秒级)。改为: 后台重算(带去重+算完入
+            # 缓存, 错误走负缓存), 本拍【不放入该周期】=> 请求毫秒返回; 前端 500ms 复访在该
+            # 周期入缓存后自动补齐(渐进填充)。render 按 d.periods 取列, 缺失周期本拍就不出列。
+            _refresh_period_bg(slot, symbol, key, label, dur, cnt,
+                               user_ma_periods, neckline_levels, preset_points,
+                               user_thresholds, cache_key, custom_levels, ip)
+            continue
         # 实时价覆盖(copy-on-write: dict(res) 生成新对象, 不污染缓存里的那份)
         if live_last is not None and isinstance(res, dict) and not res.get("error"):
             res = dict(res)
@@ -2321,6 +2945,10 @@ _FUT_MONTHS_CACHE = {}      # product -> {'ts': epoch, 'months': [id,...]} 或 {
 _FUT_MONTHS_TTL = 3600      # 合约列表一天最多变一次, 缓存 1h 足够
 _FUT_MONTHS_NEG_TTL = 60    # 查询失败负缓存 60s, 避免前端重试打爆会话
 _FUT_MONTHS_LOCK = threading.Lock()
+
+# 技术分析预热用: 启动时发现的全部股指期货月份合约 [{"symbol","name"}], 纳入预热队列
+# (打开任意子合约即秒出, 不再冷订阅大周期 K 线被监控线占满的共享连接饿死)。
+_FUT_MONTHS_DISCOVERED = []
 
 
 def _list_fut_months(product):
@@ -2486,13 +3114,11 @@ def api_view_sel():
 
 
 # ===================== API =====================
-def api_preload_priority():
-    """POST /stocktech/api/preload_priority  body {"symbols":[...]}
-    把用户(客户端 localStorage 缓存)关注的标的插到预加载队列队首, 使其优先被预热 → 打开即见。
-    服务端并不知道每个用户存了哪几个(只存浏览器本地), 故由客户端在页面加载时上报。
-    已在队中或已处理过的标忽略(不重复计算)。"""
-    body = request.get_json(silent=True) or {}
-    syms = body.get("symbols") or []
+def _preload_priority_push(syms):
+    """把一批符号插到预加载队列队首(返回实际入队数)。api_preload_priority / api_watch 共用。
+
+    已在队中或已处理过的标忽略(不重复计算); CFFEX 月份合约允许重复插队(10-27 口径)。
+    """
     if not isinstance(syms, list):
         syms = [syms]
     pushed = 0
@@ -2501,7 +3127,16 @@ def api_preload_priority():
         _front = []
         for s in syms:
             s = (s or "").strip()
-            if not s or s in _PRELOAD_SEEN:
+            if not s:
+                continue
+            # [2026-10-27] 月份合约允许重复插队: 静态预热顺序把月份排在末尾且启动时已全部
+            # 进入 _PRELOAD_SEEN, 原 seen 守卫会把页面的月份插队请求整个吞掉(实测子合约
+            # 全部就绪要几分钟)。仅对 CFFEX 放行重插(同次调用去重); 插队后 worker 对仍在
+            # 新鲜窗口内的标秒过(_preload_sym_fresh skip), 无重复计算成本; 队列里可能留有
+            # 同符号旧位置副本, 被二次 pop 时同样秒过, 无害。
+            if s in _PRELOAD_SEEN and not s.startswith("CFFEX."):
+                continue
+            if _front and any(it["symbol"] == s for it in _front):
                 continue
             # [2026-10-10 修复] 原来只认 DEFAULT+EXTRA 白名单, 月份合约(CFFEX.IF2611 等)一律被丢弃
             # => 子合约永不入预热队列, 首次点击必然冷算 6 周期(实测 13~16s)。
@@ -2530,6 +3165,17 @@ def api_preload_priority():
                 _PRELOAD_QUEUE.append(it)
             for it in _rest:
                 _PRELOAD_QUEUE.append(it)
+    return pushed
+
+
+def api_preload_priority():
+    """POST /stocktech/api/preload_priority  body {"symbols":[...]}
+    把用户(客户端 localStorage 缓存)关注的标的插到预加载队列队首, 使其优先被预热 → 打开即见。
+    服务端并不知道每个用户存了哪几个(只存浏览器本地), 故由客户端在页面加载时上报。
+    已在队中或已处理过的标忽略(不重复计算)。"""
+    body = request.get_json(silent=True) or {}
+    syms = body.get("symbols") or []
+    pushed = _preload_priority_push(syms)
     return jsonify({"ok": True, "pushed": pushed})
 
 
@@ -2674,11 +3320,21 @@ def api_tech_data():
             _USER_REQ_ACTIVE = max(0, _USER_REQ_ACTIVE - 1)
     # 以 compute_instrument 实际结果为准: 探测到无权限/未取到数据则 ok=False, 不再强行覆盖为 True
     _periods = data.get("periods") or {}
+    # 冷算非阻塞化(2026-10-23): 本拍未出结果的周期(compute_instrument 对冷未命中 continue 不入 periods)
+    # 汇总成 loading 标记, 前端据此显示"计算中…"并继续 500ms 复访补齐, 而非报错。
+    _loading = [k for k, _l, _d, _c in TECH_PERIODS if k not in _periods]
+    if _loading:
+        data["loading"] = True
+        data["loading_periods"] = _loading
     _any_data = any(
         isinstance(p, dict) and p.get("last") not in (None, "", "—", "-")
         for p in _periods.values()
     )
-    data["ok"] = bool(_any_data) and not data.get("error")
+    # ok = 无顶层错误 且(有数据 或 全部周期已出结果)。
+    #   - 部分周期还在后台冷算(_loading 非空)且尚无数据 => ok=False, 前端显示"计算中…"并继续复访;
+    #   - 有数据(哪怕部分周期仍 loading) => ok=True, 先渲染已有列, 其余列下一拍补齐;
+    #   - 全周期已出但全是错误(无权限) => ok=True 交由 render 显示"暂无行情数据"。
+    data["ok"] = (not data.get("error")) and (bool(_any_data) or not _loading)
     data["ma_periods"] = user_ma_periods
     data["neckline_levels"] = neckline_levels
     data["custom_levels"] = custom_levels
@@ -2690,7 +3346,7 @@ def api_tech_data():
                           "rsi": list(ind_params["rsi"])}
     data["acct"] = used_acct
     data["_cost_ms"] = round((time.time() - start_ts) * 1000, 2)
-    resp = jsonify(data)
+    resp = jsonify(_json_safe(data))
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Pragma"] = "no-cache"
     resp.headers["Expires"] = "0"
@@ -2890,6 +3546,22 @@ _LVL_JS = """
     }
     function kdjNat(m){ if(!m||m.k==null||m.d==null) return ''; return m.k>m.d?'up':(m.k<m.d?'down':''); }
     function kdjNatName(nat){ return nat==='up'?'多头(偏强)':(nat==='down'?'空头(偏弱)':'—'); }
+    // ===== [2026-10-28 用户裁定] RSI/KDJ 相关形态挪到对应指标行显示 =====
+    //   用户原话: "KDJ PSY RSI 相关的可以在下面对应行显示, 防止形态太多, 导致变形",
+    //   并明确 "也要算在形态数量里面, 只是显示的地方放在下面"。
+    //   sigChips(): 把 pe.rsi_kdj 里命中 want(代号白名单) 的信号渲染成小 chip, 挂在指标数值下方。
+    //   配色沿用原 sig-up(红=偏多)/sig-dn(绿=偏空), title 保留完整依据(实际值/差值/满足哪几条)。
+    //   PSY 无对应形态信号(只有 psy_dir 方向着色), 该行无需挂 chip。
+    function sigChips(list,want){
+      var out=''; var _rs=list||[];
+      for(var i=0;i<_rs.length;i++){
+        var r=_rs[i]; if(!r||!r.label) continue;
+        if(want&&want.indexOf(r.code)<0) continue;
+        out+='<span class="chip sig '+(r.dir==='down'?'sig-dn':'sig-up')+'" title="'
+             +lvlEsc(r.label+'：'+(r.reason||''))+'">'+r.label+'</span>';
+      }
+      return out;
+    }
     function kdjCell(pe){
       var m=(pe&&pe.kdj)||{};
       var kv=fmt(m.k,2), dv=fmt(m.d,2), jv=fmt(m.j,2);
@@ -2898,7 +3570,9 @@ _LVL_JS = """
       //   日线限定的必要性: 分钟级 KDJ 抖动剧烈, 逐列着色会满屏红绿噪声。
       var dir=(pe&&pe.kdj_dir!=null)?pe.kdj_dir:0;
       var body=dirWrap(dir, kv+'/'+dv+'/'+jv);
-      return '<div class="kdjbar" title="'+kv+' / '+dv+' / '+jv+(dir?'　→　'+(dir===1?'做多':'做空'):'　→　中间(不判定)')+'">'+body+'</div>';
+      // [2026-10-28] KDJ 族形态信号(KDJ超买/超卖)改挂在本行 —— 计数口径不变(仍计入形态总数)。
+      var sig=sigChips(pe&&pe.rsi_kdj,['kdj_lo','kdj_hi']);
+      return '<div class="kdjbar" title="'+kv+' / '+dv+' / '+jv+(dir?'　→　'+(dir===1?'做多':'做空'):'　→　中间(不判定)')+'">'+body+'</div>'+sig;
     }
     // ===== RSI(6/12/24) 行 =====
     //   [2026-10-10 客户要求] 只判日线; 正常白色, 做多红 / 做空绿。
@@ -2917,7 +3591,9 @@ _LVL_JS = """
       }
       var dir=(pe&&pe.rsi_dir!=null)?pe.rsi_dir:0;
       var tip='RSI 三线：'+tips.join('，')+(dir?'　→　'+(dir===1?'做多(偏低)':'做空(偏高)'):'　→　中间(不判定)');
-      return '<div class="rsibar" title="'+tip+'">'+dirWrap(dir, out.join('/'))+'</div>';
+      // [2026-10-28] RSI 族形态信号(RSI三合一/二合一、RSI做多/做空)改挂在本行 —— 计数口径不变。
+      return '<div class="rsibar" title="'+tip+'">'+dirWrap(dir, out.join('/'))+'</div>'
+             +sigChips(pe&&pe.rsi_kdj,['rsi_mix2','rsi_mix3','rsi_long','rsi_short']);
     }
 """
 
@@ -3305,18 +3981,11 @@ _SEC_JS = """
                   +'：K '+_num(kd.k,2)+' / D '+_num(kd.d,2)+' / J '+_num(kd.j,2)+kg
                   +(KDJ_MIN_GAP>0?('（幅度 ≥ '+KDJ_MIN_GAP+' 才判定为交叉）'):''))+'">'+(kd.cross==='golden'?'KDJ金叉':'KDJ死叉')+'</span>');
       }
-      // RSI(6/12/24) 三线合一 · 差值做多做空 · KDJ 超买超卖 (2026-09-20 用户规格)
-      //   后端 pe.rsi_kdj = [{code,label,dir,reason}] —— 只在 60m/日线有值, 其余周期为空数组。
-      //   dir=up 红(偏多) / dir=down 绿(偏空), 用【独立类名】sig-up/sig-dn 而不是复用 up/down:
-      //     以后若调整交叉类配色不会连带改到这一族。
-      //   六类各自独立判定(用户裁定"按需求人的来"), 所以同一格【可能出现红绿并存】, 照实全渲染。
-      //   chip 只给结论, 完整依据(实际 RSI 值/差值/满足哪几条)全在 title。
-      var _rs=pe.rsi_kdj||[];
-      for(var _ri=0;_ri<_rs.length;_ri++){
-        var _r=_rs[_ri]; if(!_r||!_r.label) continue;
-        out.push('<span class="chip sig ' + (_r.dir==='down'?'sig-dn':'sig-up') + '" title="'
-                 + lvlEsc(_r.label + '：' + (_r.reason||'')) + '\">' + _r.label + '</span>');
-      }
+      // 🔴 [2026-10-28 用户裁定] RSI/KDJ 相关形态(RSI三合一/二合一、RSI做多/做空、KDJ超买/超卖)
+      //   不再渲染在形态行 —— "防止形态太多，导致变形"，改到下方【对应指标行】显示:
+      //     RSI 族(rsi_mix2/mix3/long/short) -> RSI 行; KDJ 族(kdj_lo/kdj_hi) -> KDJ 行。
+      //   ⚠ 但【计数口径不变】: patList()/后端 _pat_count_period() 仍把 pe.rsi_kdj 逐条计入
+      //     形态总数(用户明确要求"也要算在形态数量里面, 只是显示的地方放在下面")。
       if(!out.length) return '—';
       // 形态格两列(2026-09-17 用户要求): <=4 个 chip 保持原样(inline-block 自然换行, 对现状零影响);
       //   超过 4 个才包一层 .patbox.cols2, 列优先两列填充 —— 左列 ceil(n/2) 个、余下进右列,
@@ -3598,6 +4267,7 @@ def tech_page():
     .lpf button:hover{border-color:var(--accent)}
     .err{color:var(--muted);font-size:12px}
     .nodata{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:22px 16px;text-align:center;color:var(--muted);font-size:13px;line-height:1.8}
+    .loading{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:22px 16px;text-align:center;color:var(--accent,#4C8BF5);font-size:13px}
     .legend{margin-top:10px;color:var(--muted);font-size:13px;line-height:1.7}
     </style></head><body><div class="wrap">"""
     doc += '<div class="topbar">'
@@ -3611,7 +4281,7 @@ def tech_page():
     doc += '</div>'
 
     doc += '<div class="settings">'
-    doc += '<span><label>MA</label><input id="maInput" style="width:150px" value="5,10,20,60" title="逗号分隔，如 5,10,20,60"></span>'
+    doc += '<span><label>MA</label><input id="maInput" style="width:150px" value="5,10,20,60" title="逗号分隔，如 5,10,20,60" onchange="try{_offPause=false;loadData();}catch(e){}"></span>'
     doc += '<span class="lvlbtn" onclick="lvlToggle(event)" title="勾选/取消 预设点位，或添加自定义价位（勾选后才在压力/支撑表中显示）">＋</span>'
     doc += '<span class="muted" title="点击表格中的 VR / PSY / RSI / KDJ 指标名可单独填写阈值">阈值：点击指标名填写</span>'
     doc += '<button onclick="loadData()">应用</button>'
@@ -3672,7 +4342,14 @@ def tech_page():
     // 现改为"回包后再排下一拍, 且只补差额" => 实际节奏 = max(AUTO_MS, 本轮耗时), 不丢节拍也不叠加请求。
     var AUTO_MS=500;
     var _busy=false, _wd=null, _timer=null, _t0=0;
-    function schedule(){ _timer=setTimeout(loadData, Math.max(0, AUTO_MS-(Date.now()-_t0))); }
+    // ===== 闭市保温停轮(2026-10-26, 与多标页同机制) =====
+    //   数据齐+服务端判闭市 -> 停 500ms 轮询, 只留 /api/market_state 30s 心跳, 开市自动恢复。
+    //   唤醒通道: ① mktLoop 心跳 ② MA 输入框 onchange ③ thrEdit/onAcctChange 直调 loadData()。
+    var _offPause=false, _mktTrading=null, _allOK=false;
+    function schedule(){
+      if(_offPause) return;   // 停轮: 不排节拍
+      _timer=setTimeout(loadData, Math.max(0, AUTO_MS-(Date.now()-_t0)));
+    }
     function loadData(){
       if(_busy) return;                 // 防堆积: 上一轮未归则跳过本轮(正常路径由 schedule 保证不叠加)
       if(_noData){ _t0=Date.now(); schedule(); return; }   // 无标的时保持空转探测(与原 setInterval 行为一致)
@@ -3684,18 +4361,32 @@ def tech_page():
       var url=apiBase()+'api/data?symbol='+encodeURIComponent(sym)+'&ma='+encodeURIComponent(ma)+(ACCT?'&acct='+encodeURIComponent(ACCT):'')+(thrVal()?'&thr='+encodeURIComponent(thrVal()):'')+lvlQuery()+indQuery();
       var _ctrl=null,_to=null; if(typeof AbortController!=='undefined'){ _ctrl=new AbortController(); _to=setTimeout(function(){try{_ctrl.abort();}catch(_){}},8000); }   // 防后端某次挂起导致 fetch 永不 settle
       fetch(url+'&_t='+Date.now(), {cache:'no-store', signal:_ctrl?_ctrl.signal:undefined}).then(function(r){ if(_to)clearTimeout(_to); return r.json(); }).then(function(d){
-        if(!d.ok){ document.getElementById('tbl').innerHTML='<div class=err>'+(d.error||'请求失败')+'</div>'; return; }
+        if(!d.ok){ _allOK=false; var _tb=document.getElementById('tbl'); if(d.loading){ if(_tb)_tb.innerHTML='<div class="loading">⏳ 计算中…</div>'; _noData=false; return; } if(_tb)_tb.innerHTML='<div class=err>'+(d.error||'请求失败')+'</div>'; return; }
+        _allOK = !d.loading && !(d.loading_periods&&d.loading_periods.length);   // 闭市保温停轮的"数据齐全"判据
         render(d);
       }).catch(function(e){ try{document.getElementById('tbl').innerHTML='<div class=err>'+(e&&e.message||'请求失败')+'</div>';}catch(_){} })
         .then(function(){
           var was=_busy;
           if(_wd){ clearTimeout(_wd); _wd=null; }
           _busy=false;
+          // 闭市保温评估(2026-10-26): 闭市+数据齐+有标的 -> 停轮, 顶栏明示保温状态
+          try{
+            _offPause = (_mktTrading===false && _allOK && !_noData);
+            if(_offPause){ var _u2=document.getElementById('updTime'); if(_u2) _u2.textContent='闭市保温 · '+new Date().toLocaleTimeString()+' (开市自动恢复)'; }
+          }catch(e){}
           if(was) schedule();            // 补时排下一拍(watchdog 已接管时 was=false, 不重复排)
         })
         .catch(function(){ _busy=false; _wd=null; schedule(); });   // 极端兜底: 释放链任何异常都不卡 _busy
     }
     try{ var _mi=document.getElementById('maInput'); if(_mi&&MAP) _mi.value=MAP; }catch(e){}   // MA 周期与表中 MA 行共用一份(MAP)
+    // 市场状态心跳(2026-10-26): 30s 一发, 开市时唤醒保温停轮
+    function mktLoop(){
+      fetch(apiBase()+'api/market_state',{cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+        _mktTrading = !!(d&&d.ok&&d.trading);
+        if(_offPause && _mktTrading){ _offPause=false; loadData(); }   // 开市唤醒
+      }).catch(function(){});
+    }
+    mktLoop(); setInterval(mktLoop, 30000);
     loadInst(); loadAccts(); loadData();
     </script></body></html>"""
     return doc
@@ -3731,6 +4422,9 @@ def tech_multi_page():
     .up{color:var(--up)} .down{color:var(--down)} .muted{color:var(--muted)}
     .layout{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
     .left,.right{min-width:0}
+    /* 2026-10-27 用户要求: 左侧上证指数面板可收拢, 收起后右栏独占整行宽度 */
+    .layout.collapsed{grid-template-columns:1fr}
+    .layout.collapsed .left{display:none}
     /* 两栏共用一个页面级滚动条(最右侧): 卡片自身不滚动, 整页滚动带动两栏同时移动 */
     .left .card,.right .card{overflow:visible;max-height:none}
     .card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px}
@@ -3930,6 +4624,7 @@ def tech_multi_page():
     #   回到"中间那一行的空白双击热区"(lvlZone/.lvlzone, 定义见 _SEC_JS); 顶栏只留 ⚙。
     doc += ('<div class="topbar" style="margin-bottom:8px">'
             '<h2 style="font-size:15px">📊 多标的同屏技术分析</h2>'
+            '<span class="lvlbtn" id="leftToggle" onclick="toggleLeft()" title="收起/展开左侧上证指数面板">◧ 收起左栏</span>'
             '<span class="lvlbtn indbtn" onclick="indToggle(event)" '
             'title="MACD / KDJ / BOLL / RSI 参数，以及 BOLL 显示哪条轨" aria-label="指标参数">'
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0 -1.51 1z"></path></svg></span>'
@@ -3973,6 +4668,24 @@ def tech_multi_page():
     // 月份合约视图 (2026-09-12): _view[指数symbol] = 选中的合约symbol(空=显示指数本身)
     var _view={}; var _ddSym=null; var _ddMonths={}; var _ddErr={}; var _ddBusy={};
     function apiBase(){ var p=location.pathname; var i=p.indexOf('/stocktech'); return p.substring(0,i+10)+'/'; }
+    // ===== 左侧面板收拢 (2026-10-27 用户要求: 可收起左侧上证指数, 把面积全给右栏) =====
+    var _leftCollapsed=false;
+    try{ _leftCollapsed=(localStorage.getItem('techLeftCollapsed')==='1'); }catch(e){}
+    function toggleLeft(){
+      _leftCollapsed=!_leftCollapsed;
+      var lay=document.querySelector('.layout');
+      if(lay) lay.classList.toggle('collapsed', _leftCollapsed);
+      try{ localStorage.setItem('techLeftCollapsed', _leftCollapsed?'1':'0'); }catch(e){}
+      updateLeftToggle();
+      if(!_leftCollapsed){ fetchSym(LEFT, function(){ try{ renderLeft(); }catch(e){} }); }  // 展开 -> 立即补拉左栏
+      try{ alignColumns(); }catch(e){}   // 列宽变了, 重新对齐/填充(隐藏态下自动跳过左栏)
+    }
+    function updateLeftToggle(){
+      var b=document.getElementById('leftToggle');
+      if(b) b.textContent = _leftCollapsed ? '◩ 展开左栏' : '◧ 收起左栏';
+    }
+    // 初始应用收拢态(刷新后保持用户上次选择)
+    (function(){ var lay=document.querySelector('.layout'); if(lay && _leftCollapsed) lay.classList.add('collapsed'); updateLeftToggle(); })();
 """ + _ACCT_JS + _THR_JS + _LVL_JS + _SEC_JS + """
     function fmt(v,d){ if(v==null||v==='') return '—'; var n=Number(v); if(isNaN(n)) return v; return n.toFixed(d==null?2:d); }
     function roleClass(role){ return role==='support'?'sup':'pres'; }
@@ -4060,16 +4773,20 @@ def tech_multi_page():
       el.style.setProperty('--caret', Math.max(8, Math.min(w-16, cx-4))+'px');
     }
     // 预取月份列表 (2026-09-12 用户建议: 进入页面空闲时就加载, 点击 ▼ 秒出选项, 不再现场等)
+    // 🔴 [2026-10-27 修复] 原实现失败后 _ddBusy 永远不清 + _ddErr 永久挡重试 -> 该产品
+    //   子合约列表一次失败就永远缺席, 总数里"子合约一个没加"。现失败也清 _ddBusy,
+    //   _ddErr 由 patBackfill 周期清除后自动重试。
     function prefetchDD(sym){
       if(!FUTMAP[sym]||_ddMonths[sym]||_ddErr[sym]||_ddBusy[sym]) return;
       _ddBusy[sym]=true;
       fetch(apiBase()+'api/fut_months?symbol='+encodeURIComponent(sym), {cache:'no-store'})
         .then(function(r){ return r.json(); })
         .then(function(d){
+          _ddBusy[sym]=false;
           if(d && d.ok){ _ddMonths[sym]=d.months||[]; enqueuePreload(sym,_ddMonths[sym]); } else { _ddErr[sym]=(d&&d.error)||'查询失败'; }
           if(_ddSym===sym) renderDD();
         })
-        .catch(function(){ _ddErr[sym]='网络错误'; if(_ddSym===sym) renderDD(); });
+        .catch(function(){ _ddBusy[sym]=false; _ddErr[sym]='网络错误'; if(_ddSym===sym) renderDD(); });
     }
     // 串行预取 + 间隔, 避免同时开多个天勤独立会话压垮行情源
     function preloadDD(){
@@ -4171,7 +4888,7 @@ def tech_multi_page():
     // 方案: 每个指数旗下全部月份合约在空闲时【串行+2s 间隔】预载 —— 专用通道不进 _ABORTS、
     // 不校验拍号, 请求一定跑完(后端顺势把 K 线缓存建热); 之后点击 _ready 命中即秒切。
     var _loading={}; var _EF_ACCT='';
-    var _preQ=[]; var _preBusy=false; var _preMark={}; var _selLoaded=false;
+    var _preQ=[]; var _preBusy=0; var _preMark={}; var _selLoaded=false;
     function preUrl(sym){
       var ma=MAP||'2,10,20,60';
       var acct=ACCT||_EF_ACCT;
@@ -4199,6 +4916,7 @@ def tech_multi_page():
     }
     function enqueuePreload(sym,months){
       if(!FUTMAP[sym]||!months) return;
+      reportMonthsPriority(sym,months);   // [2026-10-27] 月份插队服务端预热(每符号只报一次)
       months.forEach(function(m){
         if(!m||!m.symbol||_preMark[m.symbol]) return;
         _preMark[m.symbol]=1;
@@ -4206,11 +4924,40 @@ def tech_multi_page():
       });
       runPreQ();
     }
+    // [2026-10-27] 子合约提速 A: 月份列表到手立即上报服务端插队。
+    // 背景: 静态预热顺序月份排末尾, 重启后要等指数/候选全算完才轮到 -> 页面串行预载
+    // 全程冷算, 12 张要几分钟。服务端 preload_priority 已放行 CFFEX 重插, 此处把选中
+    // 产品的月份插到队首, 服务端预热与页面预载并行赛跑, 页面 fetch 大概率命中缓存。
+    var _preReported={};
+    function reportMonthsPriority(sym,months){
+      var ms=[];
+      (months||[]).forEach(function(m){
+        var s=m&&m.symbol;
+        if(s&&!_preReported[s]){ _preReported[s]=1; ms.push(s); }
+      });
+      if(!ms.length) return;
+      try{
+        fetch(apiBase()+'api/preload_priority',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({symbols:ms}),cache:'no-store'}).catch(function(){});
+      }catch(e){}
+    }
+    // [2026-10-27] 子合约提速 B: 预载队列 1 串行+2s -> 2 并发+1s。
+    // 依据: 服务端冷算池 _BG_EXECUTOR 恰为 2 worker, 页面 2 并发恰好喂满不超订;
+    // 现状本就是"串行 preQ + 500ms 轮询"≥2 路并行, 2 并发只把上限抬到 3, 同路径已在跑。
+    // 12 张子合约墙钟时间约减半; patLoading 的 !!_preBusy 对计数器照样成立。
+    var _PRE_N=2;
     function runPreQ(){
-      if(_preBusy||!_preQ.length) return;
-      _preBusy=true;
-      var job=_preQ.shift();
-      preFetch(job.cs,function(){ setTimeout(function(){ _preBusy=false; runPreQ(); },2000); });
+      while(_preBusy<_PRE_N && _preQ.length){
+        _preBusy++;
+        var job=_preQ.shift();
+        (function(job){
+          preFetch(job.cs,function(){
+            // 🔴 [2026-10-27] 预载失败的合约不再被 _preMark 标死: 清标记, patBackfill 会重新入队
+            if(!_ready[job.cs]) delete _preMark[job.cs];
+            setTimeout(function(){ _preBusy--; runPreQ(); },1000);
+          });
+        })(job);
+      }
     }
     function prioPreload(sym){             // 用户打开某指数下拉/选中合约: 该指数的月份插到队首
       var head=[], rest=[];
@@ -4288,6 +5035,12 @@ def tech_multi_page():
     }
     function saveSel(){
       try{ localStorage.setItem('techTabsSel', JSON.stringify(RIGHT)); }catch(e){}
+      // [2026-10-28 关注清单入库] 右栏选择变化即同步到服务端 t_tech_watch(按网关登录名隔离):
+      // 后台只监控所有用户选择的并集, 导航徽标也按用户自己选择过滤 —— 页面本地仍以 RIGHT 即时生效
+      try{
+        fetch(apiBase()+'api/watch',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({products:RIGHT}),cache:'no-store'}).catch(function(){});
+      }catch(e){}
     }
     function saveActive(){               // [2026-10-17] 选中态持久化(init 处按 techActiveSym 恢复)
       try{ localStorage.setItem('techActiveSym', _active); }catch(e){}
@@ -4298,8 +5051,23 @@ def tech_multi_page():
         if(s && s.length){
           var out=[];
           s.forEach(function(sym){ if(POOL.some(function(x){ return x.symbol===sym; }) && out.indexOf(sym)<0) out.push(sym); });
-          if(out.length) RIGHT=out.slice(0, RIGHT_MAX);
+          if(out.length){
+            RIGHT=out.slice(0, RIGHT_MAX);
+            // [2026-10-28 关注清单入库] 本地有旧选择: 迁移入库(幂等, 覆盖该用户已有行) —— 旧 localStorage 用户无缝升级
+            try{ fetch(apiBase()+'api/watch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({products:RIGHT}),cache:'no-store'}).catch(function(){}); }catch(e){}
+          }
+          return;
         }
+        // [2026-10-28] 本地无选择(新设备/清缓存): 从服务端关注清单恢复, 恢复后重渲染右栏
+        fetch(apiBase()+'api/watch',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+          if(!d||!d.ok||!d.products||!d.products.length) return;
+          var out=[];
+          d.products.forEach(function(sym){ if(POOL.some(function(x){ return x.symbol===sym; }) && out.indexOf(sym)<0) out.push(sym); });
+          if(!out.length) return;
+          RIGHT=out.slice(0, RIGHT_MAX);
+          try{ localStorage.setItem('techTabsSel', JSON.stringify(RIGHT)); }catch(e){}
+          try{ renderTabs(); renderRight(); }catch(e){}
+        }).catch(function(){});
       }catch(e){}
     }
     function buildMatrix(sym,noHead,dropLab){
@@ -4385,6 +5153,7 @@ def tech_multi_page():
     }
     function fillHeight(){
       var L=document.getElementById('leftCard'), R=document.getElementById('rightCard');
+      if(L && L.offsetParent===null) L=null;   // 左栏收拢 -> 仅按右栏填充
       var host=R||L||document.getElementById('tbl');       // 多标页=右卡片, 单页=#tbl
       if(!host) return;
       var r=host.getBoundingClientRect();
@@ -4413,6 +5182,7 @@ def tech_multi_page():
     }
     function alignColumns(){
       var L=document.getElementById('leftCard'), R=document.getElementById('rightCard');
+      if(L && L.offsetParent===null) L=null;   // 左栏收拢(display:none) -> 不参与左右对齐
       if(!L||!R) return;
       var lt=L.querySelectorAll('.sec table'), rt=R.querySelectorAll('.sec table');
       if(!lt.length||lt.length!==rt.length) return;    // 右栏无数据(⚠ no quote data)等结构不同 -> 不强行对齐
@@ -4477,9 +5247,30 @@ def tech_multi_page():
     // 不会污染新拍; schedule 用【单一 _timer】+= clearTimeout 覆盖, 杜绝多拍定时器叠加导致请求风暴。
     var AUTO_MS=500;
     var _timer=null, _autoOn=false, _tickT0=0;
+    // ===== 闭市保温停轮(2026-10-26) =====
+    //   实测: 页面开着时 500ms×8~9 标 = 11.7 req/s, 每发服务端 ~71ms CPU -> 恒吃 83% 单核;
+    //   闭市后数据不变, 重轮询纯属空转。方案: 服务端判闭市 + 本拍全部标的数据齐全 -> 停轮,
+    //   只留 /api/market_state 30s 心跳(几十字节, ~0.03 req/s), 开市自动恢复 500ms 节拍。
+    //   _mktTrading: null=未知 / true=开市 / false=闭市(mktLoop 心跳维护, 与后端闸门同口径)
+    //   _offPause: true=保温停轮中。唤醒三通道:
+    //     ① mktLoop 心跳发现开市  ② UI 看门狗(1s)发现数据不齐(切标签/选合约/预载未归)
+    //     ③ thrEdit/onAcctChange 直调 loadAll() —— 本拍用新参数全量重取, done() 再评估是否续停
+    var _offPause=false, _mktTrading=null;
+    function symComplete(s){
+      var d=_data[s];
+      if(!d||!d.ok||d.loading) return false;
+      if(d.loading_periods&&d.loading_periods.length) return false;
+      return hasData(d);
+    }
+    function allComplete(){
+      if(!symComplete(LEFT)) return false;
+      for(var i=0;i<RIGHT.length;i++){ if(!symComplete(_view[RIGHT[i]]||RIGHT[i])) return false; }
+      return true;
+    }
     function schedule(){
       if(!_autoOn) return;
       if(_timer) clearTimeout(_timer);
+      if(_offPause) return;   // 停轮: 不排节拍, 由 mktLoop/看门狗唤醒
       // 补时: 以本拍【起始时刻】为基准, 令下一拍恒定在 AUTO_MS 后启动(而不是 AUTO_MS+本拍耗时),
       // 从而节拍锁定 500ms; 至少留 30ms 防 0ms 忙循环。单 _timer+clearTimeout 保证不会叠加定时器。
       var el=Date.now()-_tickT0;
@@ -4495,7 +5286,7 @@ def tech_multi_page():
       // 无条件 +2, 但下面加了 !_loading[vsym] 门控后该请求可能不发 -> pending 永不归零 ->
       // done() 不触发 -> 不再 schedule() -> 500ms 节拍整体停摆(现象: "更新"时间冻结、
       // 所有标签数据卡在最后一帧, 等多久都不再刷新)。
-      var pending=1;
+      var pending=_leftCollapsed?0:1;
       RIGHT.forEach(function(sym){ pending += (_view[sym] && !_loading[_view[sym]])?2:1; });
       function done(){
         if(--pending>0) return;
@@ -4503,6 +5294,11 @@ def tech_multi_page():
         _scheduleAlign();
         try{ patCheck(); }catch(e){}
         try{ var ut=document.getElementById('updTime'); if(ut) ut.textContent='更新 '+new Date().toLocaleTimeString()+(ACCT?' · '+ACCT:''); }catch(e){}
+        // 闭市保温评估(2026-10-26): 服务端判闭市 + 全部标的数据齐全 -> 停轮, 顶栏明示保温状态
+        try{
+          _offPause = (_mktTrading===false && allComplete());
+          if(_offPause){ var _u2=document.getElementById('updTime'); if(_u2) _u2.textContent='闭市保温 · '+new Date().toLocaleTimeString()+' (开市自动恢复)'; }
+        }catch(e){}
         schedule();
       }
       // 渲染可能抛错的防御: 无论成功失败都 done(), 否则 pending 永不归零 → 本拍更新时间被冻死
@@ -4510,7 +5306,7 @@ def tech_multi_page():
       // 兜底: 本拍结束时若仍有未归零的计数(例如某个请求因门控未发出), 强制补齐,
       // 否则 pending 永不归零 -> done() 不触发 -> schedule() 不再排下一拍 -> 节拍永久停摆。
       setTimeout(function(){ try{ while(pending>0){ done(); } }catch(e){} }, 3000);
-      fetchSym(LEFT,function(){ safe(renderLeft); });
+      if(!_leftCollapsed) fetchSym(LEFT,function(){ safe(renderLeft); });
       RIGHT.forEach(function(sym){
         // 下拉展开期间暂停标签栏重建: 防止点击热区随 DOM 重建移动/丢失, 选完自动恢复
         fetchSym(sym,function(){ safe(function(){ if(!_ddSym) renderTabs(); if(sym===_active) renderRight(); }); });
@@ -4525,9 +5321,21 @@ def tech_multi_page():
       if(!_autoOn) return;
       loadAll();
     }
+    // ===== 市场状态心跳(2026-10-26): 30s 一发 /api/market_state(响应几十字节) =====
+    //   开市 -> _mktTrading=true, 若在保温中立即恢复轮询; 闭市 -> done() 评估停轮。
+    function mktLoop(){
+      fetch(apiBase()+'api/market_state',{cache:'no-store'}).then(function(r){ return r.json(); }).then(function(d){
+        _mktTrading = !!(d&&d.ok&&d.trading);
+        if(_offPause && _mktTrading){ _offPause=false; loadAll(); }   // 开市唤醒
+      }).catch(function(){});
+    }
+    // 停轮看门狗(1s, 纯本地无网络): 保温期间任何操作导致数据不齐(勾选新标签/切月份合约且预载未归)
+    // -> 1s 内自动恢复轮询。thrEdit/onAcctChange 走 loadAll() 直调, 不依赖本看门狗。
+    setInterval(function(){ if(_offPause && !allComplete()){ _offPause=false; if(_timer)clearTimeout(_timer); loadAll(); } }, 1000);
     // 0.5s 固定自动刷新 (2026-09-12 用户裁定: 顶栏删除, 不再提供开关; 首轮回全后由 done() 接上节奏)
     _autoOn=true;
     renderTabs(); loadAccts(); loadAll();
+    mktLoop(); setInterval(mktLoop, 30000);
     if(ACCT) restoreViewSel();     // localStorage 已有账号: 立即恢复上次合约视图; 否则等首个行情响应回读 acct
     setTimeout(preloadDD, 3000);   // 首轮数据加载完, 空闲时预取各标签月份合约(月份列表 -> 数据串行预载)
     // 点空白处关闭月份合约下拉
@@ -4570,8 +5378,9 @@ def tech_multi_page():
         if(pe.divergence) out.push(pe.divergence==='top'?'顶背离':'底背离');
         if(pe.macd&&pe.macd.cross) out.push(pe.macd.cross==='golden'?'MACD金叉':'MACD死叉');
         if(pe.kdj&&pe.kdj.cross) out.push(pe.kdj.cross==='golden'?'KDJ金叉':'KDJ死叉');
-        // RSI 合一/做多做空 + KDJ 超买超卖 (2026-09-20) 也计入形态数 —— 它们已经渲染在形态格里,
-        //   若不计数会出现"格子里的 chip 数对不上悬浮球/徽标"(用户对该口径有强诉求)。
+        // RSI 合一/做多做空 + KDJ 超买超卖 (2026-09-20) 照常计入形态数。
+        //   [2026-10-28 用户裁定] 显示位置已挪到下方 RSI/KDJ 指标行(sigChips), 但计数口径不变
+        //   —— "也要算在形态数量里面, 只是显示的地方放在下面"。悬浮球/徽标/合约下拉数字随之不变。
         (pe.rsi_kdj||[]).forEach(function(r){ if(r&&r.label) out.push(r.label); });
       });
       return out;
@@ -4620,14 +5429,10 @@ def tech_multi_page():
       return (Date.now()-(_patSeen[sym+'|'+cn]||0))>PAT_FLAP_MS;
     }
     function patCheck(){
-      // 2026-09-20 refined: 数量球/顶栏徽标总数 = 当前页【全部标的】之和, 含各指数旗下的子合约(月份合约)。
-      //   - 每个标签(左栏+右栏): 统计 指数本身 + 旗下全部月份合约(_ddMonths) 的形态数(=patDdTitle 口径)。
-      //   - 悬浮球=全页监控覆盖总量(含子合约); 下拉明细逐行相加与球一致。
-      //   - 标签上的 .tabcnt 仍为"该标签当前正在看的标的"(合约视图=那张合约), 二者口径不同, 属预期。
-      // 🔴 2026-10-17 单一数据源重构(用户裁定"公共方法里的计算值, 取值的地方调接口"):
-      //   本函数【不再计算/不再展示总数】—— 顶栏徽标/悬浮球/预警明细的数字一律来自
-      //   GET api/pattern_total(服务端 _pat_total_refresh 聚合, 与左侧导航徽标同值);
-      //   这里只保留: 新增检测(_patPrev/_patSeen) -> 未读 +N -> 提示音。
+      // 2026-10-27 refined(用户裁定, 回改 10-17 口径): 顶栏徽标/悬浮球/预警明细总数
+      //   = 当前【选中的产品】(左栏+右栏)各自的 主连(指数本身)+旗下子合约(月份合约) 形态数累加,
+      //   与合约下拉标题合计(patDdTitle)同口径; 增删产品 / 月份合约渐进就绪, 总数立即跟着变。
+      //   本函数每拍(500ms)重算并 patRender; 只保留: 新增检测(_patPrev/_patSeen) -> 未读 +N -> 提示音。
       var syms=[LEFT]; RIGHT.forEach(function(s){ syms.push(s); });
       var newN=0;      // newN = 本拍【真正的新增】条数(已读过 flap/首次门槛)
       syms.forEach(function(sym){
@@ -4659,47 +5464,76 @@ def tech_multi_page():
       });
       if(newN>0) _patUnread+=newN;   // 已读模型: 累计自上次点球(已读)以来的新增条数
       patRender();
-      patSrvTick();                  // 有变动就尽快拉一次服务端聚合值(3s 内不重复)
       if(_ddSym) patDDRefresh();     // 月份下开着: 就地刷新各行数字与标题合计
       if(newN>0) patBeep();          // 只有【新增】才走提示音(响不响由 patPlay 的门禁决定)
     }
-    // ============ 形态总数单一数据源(2026-10-17) ============
-    // 唯一计算方法在服务端(_pat_total_refresh, 5s 一拍); 这里唯一取值口 = GET api/pattern_total。
-    // 顶栏徽标 / 悬浮球 / 预警明细(patDD) / 左侧导航徽章 四者共用同一份数据, 永远同数。
-    // 本页 patCheck 只做新增检测与响铃, 不碰总数(彻底消除历史上 45 vs 12 的双口径)。
-    var _patTotalSrv=0, _patSrvRows=[], _patSrvT0=0;
-    function patSrvTick(force){
-      try{
-        var now=Date.now();
-        if(!force && now-_patSrvT0<3000) return;      // 3s 内不重复拉(patCheck 每拍都可能触发)
-        _patSrvT0=now;
-        fetch(apiBase()+'api/pattern_total',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
-          if(!d||!d.ok) return;
-          var t=parseInt(d.total,10); if(isNaN(t)) t=0;
-          _patSrvRows=(d.rows||[]).map(function(r){
-            return {sym:r.sym, n:(parseInt(r.n,10)||0), name:(r.name||NAMES[r.sym]||r.sym)};
-          });
-          if(t!==_patTotalSrv || _patDDOpen){ _patTotalSrv=t; patRender(); }
-        }).catch(function(){});
-      }catch(e){}
+    // ============ 总数=选中产品的主连+子合约累加(2026-10-27 用户裁定, 回改 10-17 全局口径) ============
+    // 顶栏徽标 / 悬浮球 / 预警明细 三者共用页面本地计算: 遍历【左栏+右栏】当前选中产品,
+    //   每个产品 = 主连(指数本身) + 旗下全部月份合约(_ddMonths) 逐行相加 —— 与合约下拉标题合计(patDdTitle)同口径。
+    //   增删产品 / 月份合约渐进就绪 / 形态出现消失, patCheck 每拍(500ms)重算, 总数立即跟着变。
+    //   服务端 api/pattern_total 保留(左侧导航徽章仍用), 本页不再调用。
+    function patPageRows(){
+      var rows=[], syms=[LEFT]; RIGHT.forEach(function(s){ syms.push(s); });
+      syms.forEach(function(sym){
+        rows.push({sym:sym, name:(NAMES[sym]||sym), n:patCountOf(sym), main:true});
+        (_ddMonths[sym]||[]).forEach(function(m){
+          rows.push({sym:m.symbol, name:(m.name||m.code||m.symbol), n:patCountOf(m.symbol), main:false});
+        });
+      });
+      return rows;
     }
-    setInterval(function(){ patSrvTick(true); }, 5000);   // 5s 一拍与服务端聚合同步
-    setTimeout(function(){ patSrvTick(true); }, 800);     // 首屏尽快出数
+    function patPageTotal(){ var rows=patPageRows(), t=0; for(var i=0;i<rows.length;i++) t+=rows[i].n; return t; }
+    // ===== [2026-10-27] 主连+子合约总数的可靠就绪: 30s 周期补漏 =====
+    // 口径"选中产品的主连+全部子合约"要求每张月份合约的数据都就绪; 原实现只有启动那
+    // 一轮串行预载且失败永不重试 -> 大量子合约永远计 0, 顶栏总数远小于真实值(实测 8 vs 32),
+    // 用户看到"只加了主连, 子合约一个没加"。本任务每 30s: 月份列表没拉到/失败的重拉,
+    // 已有列表但数据未就绪的合约重新入队预载, 直到全部就绪 -> 总数渐进累加到完整值。
+    function patBackfill(){
+      var syms=[LEFT]; RIGHT.forEach(function(s){ syms.push(s); });
+      syms.forEach(function(sym){
+        if(!FUTMAP[sym]) return;
+        if(!_ddMonths[sym]){
+          if(_ddErr[sym]) delete _ddErr[sym];     // 清失败标记让 prefetchDD 可重试
+          prefetchDD(sym);                        // 内部 _ddBusy 防重入(失败已改为清零)
+          return;
+        }
+        _ddMonths[sym].forEach(function(m){
+          var ms=m && m.symbol; if(!ms) return;
+          if((_ready[ms] && _data[ms]) || _loading[ms]) return;   // 已就绪/在途
+          if(_preQ.some(function(j){ return j.cs===ms; })) return; // 已排队
+          delete _preMark[ms];
+          _preQ.push({idx:sym, cs:ms});
+        });
+      });
+      runPreQ();
+    }
+    setInterval(function(){ try{ patBackfill(); }catch(e){} }, 30000);
+    setTimeout(function(){ try{ patRender(); }catch(e){} }, 800);   // 首屏尽快出数(数据未到时为0=隐藏, 到达后由 patCheck 每拍刷新)
     function patRender(){
       var b=document.getElementById('patBadge'), ball=document.getElementById('patBall');
-      if(_patTotalSrv<=0){
+      var total=patPageTotal();
+      // [2026-10-27] 左侧导航"技术分析"徽章与顶栏同数: 页面每拍把本地口径 total 同步给
+      // 网关导航(postMessage + localStorage 兜底 45 秒, 页面打开期间每拍续期); 导航优先用
+      // 页面值, 超过 45s 未同步(人已离开本页)即回退全局聚合 [2026-10-28 修冻结窗口]
+      try{
+        localStorage.setItem('techPatPageTotal', JSON.stringify({t: total, ts: Date.now()}));
+        if(window.parent && window.parent!==window){
+          window.parent.postMessage({type:'techPatTotal', total: total}, '*');
+        }
+      }catch(e){}
+      if(total<=0){
         _patUnread=0;
         if(b) b.style.display='none';
         if(ball) ball.style.display='none';
         if(_patDDOpen){ _patDDOpen=false; patDDRender(); }
         return;
       }
-      if(b){ b.style.display=''; b.innerHTML='🔔 形态 <b>'+_patTotalSrv+'</b>'
+      if(b){ b.style.display=''; b.innerHTML='🔔 形态 <b>'+total+'</b>'
         +(_patUnread>0? ' <span class="patunread">+'+_patUnread+'</span>':''); }
       if(ball){
         ball.style.display='flex';
         ball.className=(_patFold?'fold':'')+(_patUnread>0?' unread':'');
-        ball.innerHTML=String(_patTotalSrv)
+        ball.innerHTML=String(total)
           +'<span id="patBallX" onclick="patBallFold(event)" title="'
           +(_patFold?'展开数量球':'收拢数量球(不是关闭, 新形态仍会提醒)')+'">×</span>';
       }
@@ -4720,11 +5554,16 @@ def tech_multi_page():
       if(!_patDDOpen){ dd.style.display='none'; return; }
       var html='<div class="pddt"><span>形态预警 · 各合约数量'+(_patUnread>0?'（新增 '+_patUnread+'）':'')+'</span>'
         +'<span class="pdtst" onclick="patTest(event)" title="试听提醒音（三声短响，不受静默门禁影响）">试听</span></div>';
-      // 明细直接渲染服务端 rows(与顶栏/悬浮球/导航徽章同一个接口的同一次快照), 不再本地拼
-      if(!_patSrvRows.length) html+='<div class="pdempty">当前无形态</div>';
-      else html+=_patSrvRows.map(function(r){
-        return '<div class="pdrow"><span>'+lvlEsc(r.name)+'</span><b>'+r.n+'</b></div>';
-      }).join('');
+      // 明细=页面本地累加(2026-10-27 口径): 选中产品的 主连+子合约 逐行, 合计行与顶栏徽标同数可对账
+      var rows=patPageRows(), total=0;
+      for(var i=0;i<rows.length;i++) total+=rows[i].n;
+      if(!rows.length || total<=0) html+='<div class="pdempty">当前无形态</div>';
+      else html+=rows.map(function(r){
+        return '<div class="pdrow"><span>'+lvlEsc(r.name)
+          +(r.main? ' <i style="font-style:normal;opacity:.55;font-size:11px">主连</i>':'')
+          +'</span><b>'+r.n+'</b></div>';
+      }).join('')
+        +'<div class="pdrow" style="border-top:1px solid rgba(255,255,255,.14)"><span>合计</span><b>'+total+'</b></div>';
       dd.innerHTML=html; dd.style.display='block';
     }
     function patTest(ev){                    // 试听: 绕过全部静默门禁; 静音开关只影响"自动提醒", 不拦主动试听
@@ -4796,6 +5635,54 @@ def stock_serve_static(filename):
     return send_from_directory(_STATIC_DIR, filename)
 
 
+def api_debug_load():
+    """GET /stocktech/api/debug/load —— 负载自诊(2026-10-26, 用户实机"开应用就卡"排障用)。
+    返回本进程 CPU%/内存/线程 + 系统 CPU/内存 + 技术分析内部状态(缓存数/后台重算数/
+    交易时段判定/有效 TTL/续热窗口), 供远程判断卡顿来源(不用再猜)。"""
+    info = {"ok": True, "ts": time.time(),
+            "astock_trading": _astock_trading_now(),
+            "eff_cache_ttl_s": round(_effective_cache_ttl(), 1),
+            "preload_max_age_s": int(_preload_max_age())}
+    try:
+        import psutil
+        p = psutil.Process()
+        with p.oneshot():
+            info["proc"] = {
+                "cpu_percent": p.cpu_percent(interval=0.15),
+                "rss_mb": round(p.memory_info().rss / 1048576, 1),
+                "threads": p.num_threads(),
+            }
+        vm = psutil.virtual_memory()
+        info["sys"] = {
+            "cpu_percent": psutil.cpu_percent(interval=0.15),
+            "mem_used_pct": vm.percent,
+            "mem_avail_mb": round(vm.available / 1048576, 1),
+        }
+    except Exception as _e:
+        info["psutil_err"] = str(_e)[:80]
+    with _CACHE_LOCK:
+        info["cache_keys"] = len(_CACHE)
+    with _BG_LOCK:
+        info["bg_refreshing"] = len(_BG_REFRESHING)
+    with _USER_REQ_LOCK:
+        info["user_req_active"] = _USER_REQ_ACTIVE
+    try:
+        with _PRELOAD_LOCK:
+            info["preload_queue_len"] = len(_PRELOAD_QUEUE)
+    except Exception:
+        pass
+    return jsonify(_json_safe(info))
+
+
+def api_market_state():
+    """GET /stocktech/api/market_state —— 极轻市场状态(2026-10-26, 前端闭市保温停轮的判定源)。
+
+    与 _astock_trading_now() 同一口径(09:15-11:30 / 12:55-15:10 含缓冲, 工作日);
+    前端页面开市 500ms 轮询 / 闭市且数据齐全后停轮, 只留本端点 30s 心跳。
+    响应几十字节, 30s 一发 ≈ 0.03 req/s, 服务端成本可忽略。"""
+    return jsonify({"ok": True, "trading": bool(_astock_trading_now())})
+
+
 def register_routes(app, slots, default_key, get_slot=None, make_slot=None):
     global _SLOTS, _DEFAULT_KEY, _GET_SLOT, _MAKE_SLOT
     _SLOTS = slots
@@ -4811,8 +5698,12 @@ def register_routes(app, slots, default_key, get_slot=None, make_slot=None):
     app.add_url_rule("/stocktech/api/fut_months", view_func=api_fut_months, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/api/view_sel", view_func=api_view_sel, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/stocktech/api/preload_priority", view_func=api_preload_priority, methods=["POST"], strict_slashes=False)
+    # [2026-10-28] 用户关注清单: 选择入库, 后台只监控并集; GET 供页面跨设备恢复
+    app.add_url_rule("/stocktech/api/watch", view_func=api_watch, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/stocktech/api/accounts", view_func=api_tech_accounts, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/api/pattern_total", view_func=api_pattern_total, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/stocktech/api/debug/load", view_func=api_debug_load, methods=["GET"], strict_slashes=False)
+    app.add_url_rule("/stocktech/api/market_state", view_func=api_market_state, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/multi", view_func=tech_multi_page, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/multi/", view_func=tech_multi_page, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/static/<path:filename>", view_func=stock_serve_static, endpoint="stocktech_serve_static", methods=["GET"], strict_slashes=False)

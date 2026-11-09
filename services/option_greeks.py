@@ -86,6 +86,79 @@ def annualized_t(exercise_date, now=None):
     return secs / (365.0 * 24.0 * 3600.0)
 
 
+# ===================== 交易日口径的年化剩余时间（2026-11-02） =====================
+# 对齐 openvlab 等网站"平值隐波/隐波百分位"的 T 口径：剩余交易日 / 250。
+# 实测 SA612（标的974/行权970/9天）：同一价格按秒级日历口径反解 IV=27.7%，
+# 按交易日口径=24.9%（网站 24.48%）——近月期权 T 敏感，日历口径系统性高估 IV 约 3 个点。
+# IV 反解统一走 annualized_t_trading；annualized_t(秒级日历)保留给费率%(365/日历日)等口径。
+_TRADING_DAYS_PER_YEAR = 250.0
+
+# 中国期货市场休市日（国务院 2026 年放假安排，2025-11-04 发布；交易所随休市。
+# 调休补班的周六(2/14、2/28、5/9、9/20、10/10)交易所照休——按周末排除即可，无需单列）。
+# 表外年份自动退化为"工作日计数"(仅扣周末)；春节/国庆长假如需精确请年度更新本表。
+_HOLIDAY_RANGES = [
+    (2026, 1, 1, 2026, 1, 3),     # 元旦
+    (2026, 2, 15, 2026, 2, 23),   # 春节（9 天连休）
+    (2026, 4, 4, 2026, 4, 6),     # 清明
+    (2026, 5, 1, 2026, 5, 5),     # 劳动节
+    (2026, 6, 19, 2026, 6, 21),   # 端午
+    (2026, 9, 25, 2026, 9, 27),   # 中秋
+    (2026, 10, 1, 2026, 10, 7),   # 国庆
+]
+
+
+def _expand_holidays():
+    s = set()
+    for y1, m1, d1, y2, m2, d2 in _HOLIDAY_RANGES:
+        d = datetime.date(y1, m1, d1)
+        end = datetime.date(y2, m2, d2)
+        while d <= end:
+            s.add(d)
+            d += datetime.timedelta(days=1)
+    return frozenset(s)
+
+
+_CN_FUT_HOLIDAYS = _expand_holidays()
+
+
+def annualized_t_trading(exercise_date, now=None):
+    """交易日口径的年化剩余时间：(剩余交易日 / 250)。已过期/非法返回 0.0。
+
+    交易日 = 周一~周五 且不在休市日表内；日盘 15:00 收盘前含当日、收盘后从次日起算；
+    行权日当天计入（当日盘中仍有该期权的交易时段）。
+    对齐网站口径的校准样例：2026-11-02(一)18:00 看 2026-11-11 到期 -> 7 个交易日 -> T=0.028。
+    """
+    if exercise_date is None:
+        return 0.0
+    if now is None:
+        now = datetime.datetime.now()
+    if isinstance(exercise_date, str):
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                exercise_date = datetime.datetime.strptime(exercise_date, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return 0.0
+    if isinstance(exercise_date, datetime.datetime):
+        end_d = exercise_date.date()
+    else:
+        end_d = exercise_date
+    if end_d < now.date():
+        return 0.0
+    d = now.date()
+    if now.time() >= datetime.time(15, 0):
+        d += datetime.timedelta(days=1)
+    n = 0
+    one = datetime.timedelta(days=1)
+    while d <= end_d:
+        if d.weekday() < 5 and d not in _CN_FUT_HOLIDAYS:
+            n += 1
+        d += one
+    return n / _TRADING_DAYS_PER_YEAR
+
+
 def compute_greeks(S, K, r, v, t, option_class, d1=None):
     """计算单个 (S,K) 点的 BS 希腊值。任一必要量为 None 或 t<=0 时返回 None。"""
     if S is None or K is None or v is None or t is None or t <= 0:
@@ -142,7 +215,7 @@ def compute_chain_greeks(S, strikes, r=RISK_FREE_RATE, v=DEFAULT_VOL, t=None,
     返回：dict: strike -> {"delta","gamma","theta","vega","rho","impv"}
     """
     if t is None:
-        t = annualized_t(exercise_date)
+        t = annualized_t_trading(exercise_date)   # 2026-11-02: 交易日口径(与 IV 反解一致)
     result = {}
     for st in strikes:
         k = st.get("strike")

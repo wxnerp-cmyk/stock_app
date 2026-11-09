@@ -61,6 +61,182 @@ def _safe_int(x):
         return 0
 
 
+def _day_compute(ks, ind, sym):
+    """算单只主连的日线 MA20/60 + BOLL 三轨方向; 无日线数据/不足返回 None。
+
+    [2026-10-27] 从 FutureMonitorService._compute_day_ind 提炼为模块级,
+    供实例缓存与 pub_day_ind_map(futures_kline 扫描表)共用同一实现, 口径唯一。"""
+    try:
+        df = ks.get_bars(sym, "day", count=200)
+        if df is None or len(df) < 25:   # 至少够 MA20 + 余量
+            return None
+        c = df["close"].tolist()
+        ma20 = ind.ma(c, 20)
+        ma60 = ind.ma(c, 60)
+        bu, bm, bl = ind.boll(c, 20, 2)
+        ma20_v = _last_valid(ma20)
+        ma60_v = _last_valid(ma60)
+        if ma20_v is None and ma60_v is None:
+            return None
+        return {
+            "day_ma20": ma20_v, "day_ma60": ma60_v,
+            # [2026-10-27] 用户原始需求: 日线 MA20/60 的【方向】(末根 vs 前根), 列表显示箭头
+            "ma20_dir": _slope_dir(ma20), "ma60_dir": _slope_dir(ma60),
+            "boll_u": _last_valid(bu), "boll_m": _last_valid(bm), "boll_l": _last_valid(bl),
+            "boll_u_dir": _slope_dir(bu), "boll_m_dir": _slope_dir(bm), "boll_l_dir": _slope_dir(bl),
+        }
+    except Exception:
+        return None
+
+
+_PUB_DAY_IND = {"cache": {}, "lock": threading.Lock()}
+# [2026-10-28] 日线指标改为【后台预热 + 请求只读缓存】:
+# 之前 pub_day_ind_map 在【取数请求路径】上直接调 kline_store.get_bars 读 t_kline_bar,
+# 而自动监控扫描引擎对每个标的/周期都高频读同一张表(get_bars 在 judge/backfill 热路径),
+# 高负载下请求线程的 14 次读被拖到 14×~3s≈42s —— 用户切到期货监控首屏卡 13~45 秒的根因。
+# 现: 见过的标的由后台线程周期性算好写入缓存(300s TTL), 请求仅读缓存, 永不碰 DB,
+# 取数接口与扫描引擎的 DB 压力彻底解耦。
+_SEEN_DAY_SYMS = set()
+_DAY_IND_PREWARM = {"on": False, "lock": threading.Lock()}
+_DAY_IND_TTL = 300.0
+
+
+def _day_ind_cached_entry(cache, s, now, ttl=_DAY_IND_TTL):
+    """返回有效缓存条目 (dict, ts), 否则 None。有效=未过期且带方向字段或 _nodata 哨兵。"""
+    hit = cache.get(s)
+    if hit is None:
+        return None
+    d, ts = hit
+    if now - ts >= ttl:
+        return None
+    if isinstance(d, dict) and ("ma20_dir" in d or d.get("_nodata")):
+        return hit
+    return None
+
+
+def _day_ind_prewarm_once():
+    """对【历史见过的全部标的】算日线指标并写入缓存; 限流避免与扫描引擎抢 DB。"""
+    try:
+        from services import kline_store as _ks
+        from services import indicators as _ind
+    except Exception:
+        return
+    syms = list(_SEEN_DAY_SYMS)
+    if not syms:
+        return
+    now = time.time()
+    with _PUB_DAY_IND["lock"]:
+        cache = _PUB_DAY_IND["cache"]
+        need = [s for s in syms if _day_ind_cached_entry(cache, s, now) is None]
+    for i, s in enumerate(need):
+        if i and i % 10 == 0:
+            time.sleep(1)          # ~10 只/秒, 温和, 不抢扫描引擎带宽/DB
+        d = _day_compute(_ks, _ind, s)
+        with _PUB_DAY_IND["lock"]:
+            _PUB_DAY_IND["cache"][s] = (d if d is not None else {"_nodata": True}, time.time())
+
+
+def _day_ind_prewarm_loop():
+    while True:
+        try:
+            _day_ind_prewarm_once()
+        except Exception as _e:
+            print(f"[日指标预热] 异常: {_e}")
+        # 间隔策略(避免首屏日线列长期 '—'):
+        #  - 还没见过任何标的: 短间隔轮询等待首次请求填充 _SEEN_DAY_SYMS(否则会误判
+        #    pending=False 直接睡 60s, 线程首轮若抢在 _SEEN_DAY_SYMS 填充前跑就卡住)。
+        #  - 见过但仍有未补齐的新标的: 5s 尽快补齐。
+        #  - 见过且全部已缓存: 60s 低开销维持。
+        with _PUB_DAY_IND["lock"]:
+            cache_keys = set(_PUB_DAY_IND["cache"].keys())
+        seen = len(_SEEN_DAY_SYMS)
+        pending = bool(_SEEN_DAY_SYMS - cache_keys)
+        if seen == 0 or pending:
+            time.sleep(5)
+        else:
+            time.sleep(60)
+
+
+def _ensure_day_ind_prewarm():
+    if _DAY_IND_PREWARM.get("on"):
+        return
+    with _DAY_IND_PREWARM["lock"]:
+        if _DAY_IND_PREWARM.get("on"):
+            return
+        _DAY_IND_PREWARM["on"] = True
+    import threading as _th
+    _th.Thread(target=_day_ind_prewarm_loop, daemon=True, name="day-ind-prewarm").start()
+
+
+def pub_day_ind_map(syms, ttl=_DAY_IND_TTL):
+    """[2026-10-28] 仅读内存缓存, 不在请求路径碰 DB。
+
+    冷启动/新标的: 本函数只记录见过的标的并触发后台预热(非阻塞), 当轮返回空
+    (前端该列显示 '—'); 后台线程算好后下一拍(2s 轮询)即补齐 —— 首屏信号秒出,
+    日线方向列 1~2s 内补全。后台每 60s 把所有见过的标的重算一遍, TTL 内零 DB 开销。"""
+    _ensure_day_ind_prewarm()
+    now = time.time()
+    out = {}
+    with _PUB_DAY_IND["lock"]:
+        cache = _PUB_DAY_IND["cache"]
+        for s in syms:
+            if not s:
+                continue
+            if s not in _SEEN_DAY_SYMS:
+                _SEEN_DAY_SYMS.add(s)
+            ent = _day_ind_cached_entry(cache, s, now, ttl)
+            if ent is not None:
+                out[s] = ent[0]
+    return out
+
+
+def _last_valid(lst):
+    """取列表最后一根有效(非 None/NaN/Inf)数值; 全无效返回 None。"""
+    if not lst:
+        return None
+    for v in reversed(lst):
+        try:
+            if v is None:
+                continue
+            f = float(v)
+            if math.isnan(f) or math.isinf(f):
+                continue
+            return f
+        except Exception:
+            continue
+    return None
+
+
+def _slope_dir(lst):
+    """末值 vs 倒数第二根有效值: 1=上行, -1=下行, 0=持平/数据不足。
+
+    用于日 BOLL 上/中/下三轨趋势方向(当日 vs 前一日)。
+    """
+    if not lst or len(lst) < 2:
+        return 0
+    a = _last_valid(lst)
+    prev = None
+    for v in reversed(lst[:-1]):
+        try:
+            if v is None:
+                continue
+            f = float(v)
+            if math.isnan(f) or math.isinf(f):
+                continue
+            prev = f
+            break
+        except Exception:
+            continue
+    if a is None or prev is None:
+        return 0
+    d = a - prev
+    if d > 1e-9:
+        return 1
+    if d < -1e-9:
+        return -1
+    return 0
+
+
 def _pct_change(q):
     """涨跌幅: 基于 pre_settlement, 与 WH6/行业惯例一致。"""
     ps = _safe_float(getattr(q, "pre_settlement", 0) or getattr(q, "pre_close", 0))
@@ -165,6 +341,10 @@ class FutureMonitorService:
         self._alert_state = {}
         self._auto_thread = None
         self._auto_interval = 15        # 秒, 自动评估轮询间隔
+        # 日线 MA/BOLL 方向缓存(2026-10-27 新增两列): 仅主连, 按 symbol 去重复用
+        self._day_ind_cache = {}        # symbol -> {ma20,ma60,boll_u,boll_m,boll_l,boll_u_dir,boll_m_dir,boll_l_dir}
+        self._day_ind_ts = 0.0          # 最近一次成功刷新时间戳
+        self._day_ind_last = 0.0        # 最近一次触发刷新时间戳(节流用)
         self._last_slot = None          # 后台线程回落用的"最近一次请求解析到的账号 Slot"(见 _slot)
 
     def _slot(self):
@@ -435,6 +615,7 @@ class FutureMonitorService:
                     self._ensure_started()
                     if self._started:
                         self._auto_eval()
+                        self._refresh_day_indicators()
                 except Exception as e:
                     print(f"[期货监控] 自动评估异常: {e}", flush=True)
                 time.sleep(self._auto_interval)
@@ -477,6 +658,75 @@ class FutureMonitorService:
         for key in list(self._alert_state.keys()):
             if key not in triggered:
                 self._alert_state[key] = False
+
+    # ===== 日线 MA / BOLL 方向(2026-10-27 列表新增两列) =====
+    # 只对"当前页面监控出的主连产品"算, 按 symbol 缓存 -> 同产品多周期(5m/15m...)复用, 不重复算。
+    # 日线数据已在 K线仓库入库(day 源周期), 这里只从原始日线 bar 现算 MA20/60 与 BOLL 三轨方向,
+    # 不走指标表(日线指标表 ma20/ma60/boll 全为 NULL)。全部在后台线程算, 页面只读本内存缓存, 热路径零成本。
+    def _compute_day_ind(self, ks, ind, sym):
+        """算单只主连的日线 MA20/60 + BOLL 三轨方向; 无日线数据/不足返回 None。
+
+        [2026-10-27] 实现提炼到模块级 _day_compute(与 pub_day_ind_map 共用), 此处仅委托。"""
+        return _day_compute(ks, ind, sym)
+
+    def _refresh_day_indicators(self):
+        now = time.time()
+        main = self._main_symbols or set()
+        with self._lock:
+            cache = dict(self._day_ind_cache)
+        missing = [s for s in main if s not in cache]
+        # 全量节流: 无新增标且距上次全量<300s 且已有数据 -> 跳过(日线指标日内基本不变)。
+        # 但若主连集比缓存多出"未算标的"(渐进识别), 立即补算 -> 避免冷启动后长时间显示 —。
+        if not missing and now - self._day_ind_last < 300 and cache:
+            return
+        try:
+            from services import kline_store as ks
+            from services import indicators as ind
+        except Exception:
+            return
+        new_cache = dict(cache)  # 保留已有(含 _nodata 哨兵), 只补缺/续热, 不重算全部
+        if missing:
+            # 仅补算缺失标的(渐进识别出的新主连): 合并入缓存, 不重算已热的主连
+            for sym in missing:
+                d = self._compute_day_ind(ks, ind, sym)
+                # 无日线数据的标的落 _nodata 哨兵, 避免每轮后台循环重复查库
+                new_cache[sym] = d if d is not None else {"_nodata": True}
+        else:
+            # 300s 全量续热(主要应对日线换月/新数据): 日线指标日内基本不变, 成本极低
+            for sym in main:
+                d = self._compute_day_ind(ks, ind, sym)
+                new_cache[sym] = d if d is not None else {"_nodata": True}
+        with self._lock:
+            self._day_ind_cache = new_cache
+            self._day_ind_ts = time.time()
+        self._day_ind_last = time.time()
+
+    def day_ind_snapshot(self):
+        """日线指标缓存只读快照({sym: dict | {"_nodata": True}})。
+
+        供外部模块复用(2026-10-27: futures_kline 期货监控扫描表加日MA/BOLL两列)。
+        数据由本服务后台线程 300s 节流续热, 调用方只读内存, 零计算成本;
+        缓存没有的 symbol 说明主连尚未识别/无日线, 调用方显示 '—' 即可。"""
+        with self._lock:
+            return dict(self._day_ind_cache)
+
+    def _attach_day_indicators(self, result):
+        """把日线 MA/BOLL 缓存挂到行情行上(无数据的品种不挂, 前端显示 '—')。
+
+        冷启动/缓存为空且主连已识别时, 同步补齐一次 -> 首屏即出数, 避免闪 '—'。
+        一旦缓存非空, 后续请求只读内存缓存(零成本), 由后台线程按 300s 节流续热。
+        """
+        with self._lock:
+            cache = dict(self._day_ind_cache)
+            main_syms = list(self._main_symbols)
+        if not cache and main_syms:
+            self._refresh_day_indicators()
+            with self._lock:
+                cache = dict(self._day_ind_cache)
+        for q in result:
+            d = cache.get(q.get("symbol"))
+            if d and not d.get("_nodata"):
+                q.update(d)
 
     def _ensure_event_table(self):
         if futures_db is None:
@@ -588,6 +838,9 @@ class FutureMonitorService:
                 q["in_session"] = False
                 q["session_phase"] = "closed"
             result.append(q)
+
+        # 挂日线 MA/BOLL 方向(2026-10-27 新增两列, 后台预计算, 热路径只读缓存)
+        self._attach_day_indicators(result)
 
         # 排序: 主力在前, 然后按涨跌幅绝对值降序(波动大的显眼)
         result.sort(key=lambda x: (-int(x.get("is_main", False)), -abs(x.get("change_pct", 0) or 0)))
@@ -801,15 +1054,24 @@ function fmBase(){
 function fmApi(path){ return fmBase() + '/api' + path; }
 function fmFetch(url,opts){ return fetch(url, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{})).then(function(r){return r.json();}); }
 
+function dayDirArrow(v){ return v>0?'<span class="up">↑</span>':(v<0?'<span class="down">↓</span>':'<span style="color:var(--muted)">→</span>'); }
+function dayMaCell(it){
+  if(it.day_ma20==null && it.day_ma60==null) return '<span style="color:var(--muted)">—</span>';
+  return (it.day_ma20!=null?it.day_ma20.toFixed(1):'—')+' / '+(it.day_ma60!=null?it.day_ma60.toFixed(1):'—');
+}
+function dayBollCell(it){
+  if(it.boll_u_dir==null) return '<span style="color:var(--muted)">—</span>';
+  return dayDirArrow(it.boll_u_dir)+dayDirArrow(it.boll_m_dir)+dayDirArrow(it.boll_l_dir);
+}
 function fmRenderList(d){
   var items=d.data||[];
   document.getElementById('fmStat').textContent='共 '+d.total_subscribed+' 个合约 · 主力 '+d.main_count+' 个 · 监控中 '+((d.monitoring!=null)?d.monitoring:0)+' 个 · 当前显示 '+items.length+' 个';
   if(!items.length){ document.getElementById('fmList').innerHTML='<div class="fm-empty">暂无行情数据(可能天勤账户未就绪)</div>'; return; }
-  var html='<table><thead><tr><th>合约</th><th>交易所</th><th>最新价</th><th>涨跌%</th><th>涨跌额</th><th>成交量</th><th>持仓量</th><th>更新时间</th></tr></thead><tbody>';
+  var html='<table><thead><tr><th>合约</th><th>交易所</th><th>最新价</th><th>涨跌%</th><th>涨跌额</th><th>成交量</th><th>持仓量</th><th>日MA20/60</th><th title="三个箭头依次为 BOLL 上/中/下轨方向">日BOLL方向</th><th>更新时间</th></tr></thead><tbody>';
   items.forEach(function(it){
     var cls=it.change_pct>=0?'up':'down';
     var tag=it.is_main?'<span class="tag">主力</span>':'';
-    html+='<tr class="'+(it.is_main?'main':'')+'"><td>'+(it.name||it.symbol)+tag+'</td><td>'+it.exchange_name+'</td><td class="'+cls+'">'+it.last_price+'</td><td class="'+cls+'">'+(it.change_pct>=0?'+':'')+it.change_pct+'%</td><td class="'+cls+'">'+(it.change>=0?'+':'')+it.change+'</td><td>'+it.volume+'</td><td>'+it.open_interest+'</td><td>'+it.update_time+'</td></tr>';
+    html+='<tr class="'+(it.is_main?'main':'')+'"><td>'+(it.name||it.symbol)+tag+'</td><td>'+it.exchange_name+'</td><td class="'+cls+'">'+it.last_price+'</td><td class="'+cls+'">'+(it.change_pct>=0?'+':'')+it.change_pct+'%</td><td class="'+cls+'">'+(it.change>=0?'+':'')+it.change+'</td><td>'+it.volume+'</td><td>'+it.open_interest+'</td><td>'+dayMaCell(it)+'</td><td>'+dayBollCell(it)+'</td><td>'+it.update_time+'</td></tr>';
   });
   html+='</tbody></table>';
   document.getElementById('fmList').innerHTML=html;

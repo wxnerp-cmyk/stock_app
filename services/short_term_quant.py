@@ -14,6 +14,7 @@
 import time
 import html
 import math
+import threading
 import traceback
 from datetime import datetime
 from typing import Dict, List, Optional, Any
@@ -512,13 +513,20 @@ def evaluate_short_term(symbol: str, slot, max_wait: float = 8.0):
         "note": "",
     }
 
+    # [2026-11-04] 命中缓存直接返回(零计算零网络), 避免每次点击 10s 现算并饿死快照线程
+    _now = time.time()
+    with _DETAIL_CACHE_LOCK:
+        _hit = _DETAIL_CACHE.get(symbol)
+    if _hit and _now - _hit[0] < _DETAIL_CACHE_TTL:
+        return _hit[1]
+
     if slot is None or slot.status != "online" or slot.client is None:
         result["ok"] = False
         result["error"] = "默认账户行情未就绪"
         return result
 
     try:
-        # 订阅 + 最新价
+        # 订阅 + 最新价(主连已在监控池订阅, get_quote 读内存极快, 不再阻塞)
         try:
             slot.ensure_subscribed([symbol])
         except Exception:
@@ -527,11 +535,26 @@ def evaluate_short_term(symbol: str, slot, max_wait: float = 8.0):
         current_price = _current_price_from_quote(quote)
         result["current_price"] = current_price
 
-        # 并行获取三个周期 K 线会冲突 wait_update，这里串行获取
-        # 每个周期单独 get_kline 内部只等待对象就绪（轮询线程驱动），不主动 wait_update
-        df_daily = slot.get_kline(symbol, 86400, 30)
-        df_30m = slot.get_kline(symbol, 1800, 40)
-        df_5m = slot.get_kline(symbol, 300, 30)
+        # K 线数据源: 优先本地 K 线仓库(与列表快照同源, 零网络订阅, 不占 GIL);
+        # 仓库数据不足(非监控品种/未入库)再回退实时 get_kline。三组周期均本地读 ->
+        # 详情页首算从 ~10s 降到亚秒级, 且不再饿死后台列表快照线程。
+        from services import scan_store as _ss
+        def _load_or_live(per, dur, cnt, win, min_need):
+            df = None
+            try:
+                df = _ss.load_window(symbol, per, win=win)
+            except Exception:
+                df = None
+            if df is None or df.empty or len(df) < min_need:
+                try:
+                    df = slot.get_kline(symbol, dur, cnt)
+                except Exception:
+                    df = None
+            return df
+        # win: 30m 由 5m 源派生(DERIVE_FACTOR=6), 需多读源周期(300 根 5m -> ~50 根 30m, 满足 MACD>=35)
+        df_daily = _load_or_live("day", 86400, 30, 30, 21)
+        df_30m = _load_or_live("30m", 1800, 40, 300, 35)
+        df_5m = _load_or_live("5m", 300, 30, 30, 20)
 
         # 如果日线数据不足，尝试用主力连续合约
         if (df_daily is None or df_daily.empty or len(df_daily) < 21) and symbol.startswith("KQ.m@"):
@@ -600,7 +623,342 @@ def evaluate_short_term(symbol: str, slot, max_wait: float = 8.0):
         result["trace"] = traceback.format_exc()
         result["elapsed_ms"] = round((time.time() - start) * 1000, 1)
 
+    # [2026-11-04] 仅缓存成功结果(失败不缓存, 下次点击可重试恢复)
+    if result.get("ok"):
+        with _DETAIL_CACHE_LOCK:
+            _DETAIL_CACHE[symbol] = (time.time(), result)
+
     return result
+
+
+# ==================== 列表快照(后台慢算, 页面只读内存) ====================
+# 需求(2026-11-03): 短线量化列表页改造 —— 行式列表, 只判主连日K, 列:
+#   合约名称/更新时间/最新价格/MA20/MA60/BOLL上下轨方向/成交量·持仓量(当日,5,10,55日)/技术形态
+# 性能铁律: 90 品种全量指标绝不在请求路径现算。后台守护线程逐品种慢算进内存快照,
+#   页面只读 _LIST_SNAP 毫秒级渲染; 15 分钟无人访问自动休眠; 停盘时段降频。
+# 数据源: 日K=scan_store.load_window(sym,"day")(期货监控 K线仓库, 模板并集品种必在库);
+#   最新价/当日量/当日仓=slot.get_quotes() 缓存(轮询线程已写, 零阻塞); 形态=ta_patterns 同口径。
+
+_SNAP_LOCK = threading.RLock()
+_LIST_SNAP = {}          # symbol -> row dict
+_LIST_SNAP_TS = 0.0      # 上一整轮完成时刻
+_LIST_VIEW_TS = 0.0      # 最近一次列表页被访问(空闲闸门)
+_POOL_CACHE = (0.0, None)   # (ts, (groups, src_label))
+_SNAP_THREAD_STARTED = False
+
+SNAP_PACE = 0.35         # 每品种之间 sleep(s), 控 CPU 与 GIL 占用
+SNAP_TTL_IN = 120.0      # 交易时段: 整轮之间额外间隔(日K列表无需 60s 级新鲜度, 降盘中负载)
+SNAP_TTL_OUT = 600.0     # 停盘时段: 降频 10 倍
+SNAP_IDLE_AFTER = 900    # 列表页 N 秒无人访问 -> 线程休眠(不空转)
+SNAP_IDLE_POLL = 5       # 休眠期轮询间隔(s): 用户打开页面后尽快唤醒开算
+
+# ---- 盘中增量优化: 日K签名比对(收盘上界内日K序列不变 -> 指标列盘中无需重算) ----
+# _ROW_SIG: symbol -> 该行指标所依据的日K最后一根 bar_time(收盘上界内)。
+# 盘中每轮批量取一次全池签名(一条 SQL), 与内存比对: 未变 -> 仅刷新 quote 实时字段;
+# 变了(收盘后新日线入库/新进池) -> 全量重算。结果不入库, 只存内存。
+_ROW_SIG = {}
+_PREWARMED = False       # 进程启动后首轮无视空闲闸门, 直接预热一次(用户首开即全量)
+_PAT_CROSS_WIN = 5       # MACD 金叉/死叉计入"技术形态"的近期窗口(根)
+_PAT_DIV_WIN = 10        # 顶/底背离计入的近期窗口(根, x2 距今)
+
+# [2026-11-04] 详情页结果缓存: 详情页 evaluate_short_term 每次点击会实时现算
+# (3 周期 K 线 + 6 条件, 原约 10s), 且该同步计算占满 GIL 会饿死列表快照线程 -> 列表也卡。
+# 成功结果按 symbol 缓存 120s, 命中零计算零网络; K 线数据源改本地仓库(与列表快照同源),
+# 首算也从 ~10s 降到亚秒级, 彻底解除对快照线程的饿死。
+_DETAIL_CACHE = {}            # symbol -> (ts, result)
+_DETAIL_CACHE_LOCK = threading.Lock()
+_DETAIL_CACHE_TTL = 120.0     # 秒(与列表快照交易时段 TTL 同量级)
+
+
+def _pool_groups():
+    """列表品种池(60s 缓存): 期货监控模板勾选品种并集 -> 全市场回落。
+    返回 [(exchange, exchange_name, [{code,name,symbol}])], src_label。"""
+    global _POOL_CACHE
+    now = time.time()
+    if _POOL_CACHE[0] and now - _POOL_CACHE[0] < 60:
+        return _POOL_CACHE[1]
+    groups = list_futures_products()
+    src_label = "全市场"
+    try:
+        from services import scan_template_db as _std
+        prods = _std.monitor_products() or []
+    except Exception:
+        prods = []
+    if prods:
+        want = {str(x).strip().upper() for x in prods if x}
+        want_pc = {w.split(".", 1)[-1] for w in want}
+        out, n = [], 0
+        for ex, name, items in groups:
+            picked = [it for it in items
+                      if it["code"].upper() in want_pc or ("%s.%s" % (ex, it["code"])).upper() in want]
+            if picked:
+                out.append((ex, name, picked))
+                n += len(picked)
+        if n:
+            groups, src_label = out, "模板并集(%d)" % n
+    _POOL_CACHE = (now, (groups, src_label))
+    return _POOL_CACHE[1]
+
+
+def _dir_of(cur, prev):
+    """方向: 'up'/'dn'/'flat'/''。"""
+    if cur is None or prev is None:
+        return ""
+    if cur > prev:
+        return "up"
+    if cur < prev:
+        return "dn"
+    return "flat"
+
+
+def _fmt_vol(v):
+    """量/仓展示: 亿/万两位紧凑格式, 空值显示 —。"""
+    v = _safe_float(v)
+    if v is None:
+        return "—"
+    av = abs(v)
+    if av >= 1e8:
+        return "%.2f亿" % (v / 1e8)
+    if av >= 1e4:
+        return "%.1f万" % (v / 1e4)
+    return "%.0f" % v
+
+
+def _batch_day_sig(symbols):
+    """一条 SQL 批量取全池日K签名: symbol -> 收盘上界内最后一根 bar_time。
+    用于盘中比对"日K序列是否变化"——收盘上界内序列不变, 指标列无需重算。"""
+    out = {}
+    if not symbols:
+        return out
+    try:
+        from services import kline_store as _kst
+        from services import scan_store as _ss
+        cutoff = _ss._closed_cutoff("day")
+        conn = _kst._get_conn()
+        try:
+            cur = conn.cursor()
+            CH = 200
+            for i in range(0, len(symbols), CH):
+                chunk = list(symbols[i:i + CH])
+                ph = ",".join(["%s"] * len(chunk))
+                cur.execute(
+                    "SELECT symbol, MAX(bar_time) FROM t_kline_bar "
+                    "WHERE period='day' AND bar_time <= %%s AND symbol IN (%s) "
+                    "GROUP BY symbol" % ph,
+                    (cutoff, *chunk))
+                for s, bt in cur.fetchall():
+                    out[s] = bt
+            cur.close()
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+    return out
+
+
+def _apply_quote(row, q):
+    """增量刷新: 仅用实时 quote 更新 4 个实时字段(其余指标列沿用快照)。"""
+    row = dict(row)
+    row["price"] = _safe_float(q.get("last_price"))
+    row["vol_now"] = _safe_float(q.get("volume"))
+    row["oi_now"] = _safe_float(q.get("open_interest"))
+    row["update"] = q.get("update_time") or row.get("update") or ""
+    return row
+
+
+def _oi_list(sym, win=55):
+    """读仓库日K持仓量序列(t_kline_bar.oi)。
+    get_bars 的 SELECT 不带 oi 列(期货监控核心读路径, 不动), 这里按同一收盘上界
+    (_closed_cutoff('day'))独立直查, 只取最近 win 根, 单条主键前缀扫描极轻。"""
+    try:
+        from services import kline_store as _kst
+        from services import scan_store as _ss
+        conn = _kst._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT bar_time, oi FROM t_kline_bar "
+                "WHERE symbol=%s AND period='day' AND oi IS NOT NULL AND bar_time <= %s "
+                "ORDER BY bar_time DESC LIMIT %s",
+                (sym, _ss._closed_cutoff("day"), int(win)))
+            rows = list(reversed(cur.fetchall()))
+            cur.close()
+        finally:
+            conn.close()
+        return [float(r[1]) for r in rows if r[1] is not None]
+    except Exception:
+        return []
+
+
+def _compute_row(sym, name, ex, qmap):
+    """单品种一行: 日K指标(仓库) + 实时快照(quote 缓存) + 技术形态(ta_patterns 同口径)。"""
+    row = {
+        "symbol": sym, "name": name, "exchange": ex,
+        "price": None, "update": "",
+        "ma20": None, "ma20_dir": "", "ma60": None, "ma60_dir": "",
+        "bup": None, "bup_dir": "", "blw": None, "blw_dir": "",
+        "vol_now": None, "oi_now": None,
+        "vol5": None, "vol10": None, "vol55": None,
+        "oi5": None, "oi10": None, "oi55": None,
+        "pats": [], "note": "",
+    }
+    q = qmap.get(sym)
+    if q:
+        row["price"] = _safe_float(q.get("last_price"))
+        row["vol_now"] = _safe_float(q.get("volume"))
+        row["oi_now"] = _safe_float(q.get("open_interest"))
+        row["update"] = q.get("update_time") or ""
+    df = None
+    try:
+        from services import scan_store
+        df = scan_store.load_window(sym, "day")
+    except Exception:
+        df = None
+    if df is None or df.empty:
+        row["note"] = "仓库无日K"
+        return row
+    try:
+        close = df["close"].astype(float)
+        vol = df["volume"].astype(float)
+        ma20 = _ma(close, 20)
+        ma60 = _ma(close, 60)
+        std = close.rolling(20, min_periods=2).std()
+        bup = ma20 + 2 * std
+        blw = ma20 - 2 * std
+        n = len(close)
+        row["ma20"] = float(ma20.iloc[-1])
+        row["ma20_dir"] = _dir_of(row["ma20"], float(ma20.iloc[-2])) if n >= 2 else ""
+        if n >= 61:
+            row["ma60"] = float(ma60.iloc[-1])
+            row["ma60_dir"] = _dir_of(row["ma60"], float(ma60.iloc[-2]))
+        row["bup"] = float(bup.iloc[-1])
+        row["bup_dir"] = _dir_of(row["bup"], float(bup.iloc[-2])) if n >= 2 else ""
+        row["blw"] = float(blw.iloc[-1])
+        row["blw_dir"] = _dir_of(row["blw"], float(blw.iloc[-2])) if n >= 2 else ""
+        for win, key in ((5, "vol5"), (10, "vol10"), (55, "vol55")):
+            if n >= win:
+                row[key] = float(vol.tail(win).mean())
+        oi = None
+        oi_list = _oi_list(sym, 55)
+        if oi_list:
+            oi = oi_list
+        elif "open_interest" in df.columns:
+            oi = df["open_interest"].astype(float).tolist()
+        if oi:
+            for win, key in ((5, "oi5"), (10, "oi10"), (55, "oi55")):
+                if len(oi) >= win:
+                    row[key] = float(sum(oi[-win:]) / win)
+            if row["oi_now"] is None:
+                row["oi_now"] = float(oi[-1])
+        if row["price"] is None:
+            row["price"] = float(close.iloc[-1])
+        if row["vol_now"] is None:
+            row["vol_now"] = float(vol.iloc[-1])
+        if not row["update"]:
+            try:
+                row["update"] = df.index[-1].strftime("%m-%d")
+            except Exception:
+                row["update"] = str(df.index[-1])[:10]
+        # 技术形态: MACD 金叉/死叉 + 顶/底背离(与期货监控/技术分析同一套 ta_patterns 口径)
+        from services import ta_patterns
+        dif, dea, _h = _macd(close)
+        analysis = ta_patterns.analyze(
+            df, {"macdDif": list(dif), "macdDea": list(dea)}, order=3, lookback=150)
+        pats = []
+        for c in analysis.get("macd_crosses", []):
+            if n - 1 - c["idx"] <= _PAT_CROSS_WIN:
+                pats.append("MACD金叉" if c["type"] == "golden" else "MACD死叉")
+        for d in analysis.get("divergences", []):
+            if n - 1 - d.get("x2", -1) <= _PAT_DIV_WIN:
+                pats.append("顶背离" if d["type"] == "top" else "底背离")
+        row["pats"] = pats
+    except Exception as e:
+        row["note"] = "计算异常:%s" % str(e)[:60]
+    return row
+
+
+def _snap_loop():
+    """后台守护线程: 整轮逐品种慢算 -> _LIST_SNAP。空闲/停盘自动降频或休眠。
+
+    盘中增量: 每轮先用 _batch_day_sig 比对日K签名——收盘上界内日K序列不变,
+    指标列(MA/BOLL/均量仓/形态)盘中算出来恒等, 跳过全部 DB+CPU 重算, 仅用
+    quote 刷新 4 个实时字段。签名变了(收盘后新日线入库/品种新进池)才全量重算。"""
+    global _LIST_SNAP_TS, _PREWARMED
+    while True:
+        try:
+            if _PREWARMED and time.time() - _LIST_VIEW_TS > SNAP_IDLE_AFTER:
+                time.sleep(SNAP_IDLE_POLL)
+                continue
+            groups, _src = _pool_groups()
+            slot = _get_slot()
+            if slot is not None and groups:
+                try:
+                    slot.ensure_subscribed(
+                        [it["symbol"] for _, _, items in groups for it in items])
+                except Exception:
+                    pass
+            qmap = {}
+            if slot is not None:
+                try:
+                    for q in slot.get_quotes():
+                        if isinstance(q, dict) and q.get("symbol"):
+                            qmap[q["symbol"]] = q
+                except Exception:
+                    qmap = {}
+            syms = [it["symbol"] for _, _, items in groups for it in items]
+            sigs = _batch_day_sig(syms)
+            t_pass = time.time()
+            done = full = 0
+            for _ex, _nm, items in groups:
+                for it in items:
+                    sym = it["symbol"]
+                    sig = sigs.get(sym)
+                    old = _LIST_SNAP.get(sym)
+                    q = qmap.get(sym)
+                    try:
+                        if (sig is not None and _ROW_SIG.get(sym) == sig
+                                and old is not None):
+                            # 增量快路径: 日K没变, 只刷新实时字段(纯内存, ~0ms)
+                            if q is not None:
+                                with _SNAP_LOCK:
+                                    _LIST_SNAP[sym] = _apply_quote(old, q)
+                        else:
+                            row = _compute_row(sym, it["name"], _ex, qmap)
+                            if row is not None:
+                                with _SNAP_LOCK:
+                                    _LIST_SNAP[sym] = row
+                                _ROW_SIG[sym] = sig
+                            full += 1
+                            time.sleep(SNAP_PACE)
+                    except Exception:
+                        traceback.print_exc()
+                    done += 1
+                    if done % 30 == 0:
+                        print("[短线量化] 快照进度 %d 品种(全算 %d), 已耗时 %.1fs"
+                              % (done, full, time.time() - t_pass), flush=True)
+            _LIST_SNAP_TS = time.time()
+            _PREWARMED = True
+            print("[短线量化] 快照整轮完成 %d 品种(全算 %d / 增量 %d), 耗时 %.1fs"
+                  % (done, full, done - full, time.time() - t_pass), flush=True)
+        except Exception:
+            traceback.print_exc()
+            time.sleep(30)
+        try:
+            from services.option_rate import _scan_window_now
+            ttl = SNAP_TTL_IN if _scan_window_now() else SNAP_TTL_OUT
+        except Exception:
+            ttl = SNAP_TTL_IN
+        time.sleep(ttl)
+
+
+def _ensure_snap_thread():
+    global _SNAP_THREAD_STARTED
+    if _SNAP_THREAD_STARTED:
+        return
+    _SNAP_THREAD_STARTED = True
+    t = threading.Thread(target=_snap_loop, name="sq-snap", daemon=True)
+    t.start()
+    print("[短线量化] 列表快照线程已启动(慢算后台, 页面只读内存)", flush=True)
 
 
 # ==================== HTML / CSS ====================
@@ -623,19 +981,28 @@ _SQ_STYLE = '''
 .empty{padding:30px;text-align:center;color:var(--muted);background:var(--surface);border:1px dashed var(--border);border-radius:8px}
 .signal-yes{color:var(--accent);font-weight:700}
 .signal-no{color:var(--muted)}
-/* 期货列表 */
-.sq-search{display:flex;gap:10px;margin-bottom:14px}
+/* 期货列表(行式表格, 参考股票筛选版式) */
+.sq-search{display:flex;gap:10px;margin-bottom:14px;align-items:center;flex-wrap:wrap}
 .sq-search input{flex:1;min-width:200px;padding:8px 12px;background:#0d1424;border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:14px}
+.sq-meta{font-size:12px;color:var(--muted)}
 .sq-ex-tabs{display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap}
 .sq-ex-tabs button{padding:5px 12px;background:var(--surface);border:1px solid var(--border);color:var(--muted);border-radius:14px;cursor:pointer;font-size:13px}
 .sq-ex-tabs button.active{background:var(--accent);color:#05101c;border-color:var(--accent);font-weight:700}
-.sq-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.sq-card{display:block;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px;color:var(--text);text-decoration:none;transition:.15s}
-.sq-card:hover{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.sq-card .nm{font-size:15px;font-weight:700}
-.sq-card .code{font-size:12px;color:var(--muted);margin-top:4px;word-break:break-all}
 .sq-group{margin-bottom:18px}
 .sq-group h3{color:var(--accent);font-size:15px;margin:0 0 8px;font-weight:700}
+.sq-table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--border);border-radius:8px;overflow:hidden;font-size:13px}
+.sq-table th{background:var(--surface2);color:var(--muted);font-weight:600;padding:8px 10px;text-align:center;white-space:nowrap;position:sticky;top:0}
+.sq-table td{padding:7px 10px;border-top:1px solid var(--border);text-align:center;white-space:nowrap}
+.sq-table th.left,.sq-table td.left{text-align:left}
+.sq-table tbody tr{cursor:pointer;transition:.12s}
+.sq-table tbody tr:hover{background:rgba(64,158,255,.08)}
+.sq-table .nm{font-weight:700}
+.sq-table .code{color:var(--muted);font-size:12px}
+.sq-table .s{color:var(--muted);font-size:12px}
+.up{color:var(--up)} .dn{color:var(--down)} .flat{color:var(--muted)}
+.pat{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;margin:1px 2px;background:var(--surface2);color:var(--muted)}
+.pat.bull{background:rgba(255,77,79,.15);color:var(--up)}
+.pat.bear{background:rgba(25,195,125,.15);color:var(--down)}
 .back-link{display:inline-block;margin-bottom:12px;color:var(--accent);text-decoration:none;font-size:13px}
 .back-link:hover{text-decoration:underline}
 </style>
@@ -643,28 +1010,40 @@ _SQ_STYLE = '''
 
 _SQ_LIST_SCRIPT = '''
 <script>
-function sqTextFilter(){
+var sqCurEx='';   // 当前选中交易所(空=全部)。搜索与 tab 过滤叠加生效, 互不覆盖。
+function sqApply(){
   var q=document.getElementById('sqSearch').value.trim().toLowerCase();
   var groups=document.querySelectorAll('.sq-group');
   for(var i=0;i<groups.length;i++){
-    var g=groups[i]; var cards=g.querySelectorAll('.sq-card'); var any=false;
-    for(var j=0;j<cards.length;j++){
-      var c=cards[j]; var t=c.textContent.toLowerCase();
-      var show=(!q||t.indexOf(q)>=0);
-      c.style.display=show?'':'none'; if(show) any=true;
+    var g=groups[i];
+    var exOk=(!sqCurEx||g.getAttribute('data-group')===sqCurEx);
+    var rows=g.querySelectorAll('tbody tr'); var any=false;
+    for(var j=0;j<rows.length;j++){
+      var r=rows[j]; var t=r.textContent.toLowerCase();
+      var show=exOk&&(!q||t.indexOf(q)>=0);
+      r.style.display=show?'':'none'; if(show) any=true;
     }
-    g.style.display=any?'':'none';
+    g.style.display=(exOk&&any)?'':'none';
   }
 }
+function sqTextFilter(){ sqApply(); }
 function sqEx(ex){
-  var groups=document.querySelectorAll('.sq-group');
-  for(var i=0;i<groups.length;i++){
-    groups[i].style.display=(!ex||groups[i].getAttribute('data-group')===ex)?'':'none';
-  }
+  sqCurEx=ex;
   var tabs=document.querySelectorAll('#sqExTabs button');
   for(var k=0;k<tabs.length;k++){ tabs[k].className=(tabs[k].getAttribute('data-ex')===ex)?'active':''; }
-  if(ex){ document.getElementById('sqSearch').value=''; sqTextFilter(); }
+  sqApply();
 }
+function sqRowGo(sym){ location.href='?symbol='+encodeURIComponent(sym); }
+(function(){
+  // 60s 自动刷新(可关, 状态记 sessionStorage)
+  var box=document.getElementById('sqAuto');
+  if(box){
+    var on=sessionStorage.getItem('sqAuto')!=='0';
+    box.checked=on;
+    box.addEventListener('change',function(){ sessionStorage.setItem('sqAuto',box.checked?'1':'0'); });
+    if(box.checked){ setTimeout(function(){ location.reload(); },60000); }
+  }
+})();
 </script>
 '''
 
@@ -746,32 +1125,110 @@ def shortquant_tabbar(active):
     return f'<div class="opt-tabbar"><a class="{cls}" href="?">期货列表</a></div>'
 
 
+def _cell_dir(value, d, nd=1):
+    """数值+方向箭头单元格: <span class="up">3456.0 ↑</span>。"""
+    if value is None:
+        return "—"
+    arrow = {"up": "↑", "dn": "↓", "flat": "→"}.get(d, "")
+    cls = {"up": "up", "dn": "dn", "flat": "flat"}.get(d, "flat")
+    return f'<span class="{cls}">{_fmt(value, nd)}{(" " + arrow) if arrow else ""}</span>'
+
+
+def _cell_vol_oi(v, o):
+    """量/仓并排单元格: 12.3万<span class="s">/45.6万</span>。"""
+    if v is None and o is None:
+        return "—"
+    return f'{_fmt_vol(v)}<span class="s">/{_fmt_vol(o)}</span>'
+
+
+def _cell_pats(pats):
+    """技术形态徽章: 多头口径红(MACD金叉/底背离), 空头口径绿(MACD死叉/顶背离)。"""
+    if not pats:
+        return '<span class="s">—</span>'
+    out = []
+    for p in pats:
+        cls = "bull" if ("金叉" in p or "底背离" in p) else "bear"
+        out.append(f'<span class="pat {cls}">{html.escape(p)}</span>')
+    return "".join(out)
+
+
 def _build_list_html():
-    """期货品种列表页：按交易所分组 + 搜索 + 点击进入短线量化详情。"""
-    groups = list_futures_products()
+    """期货品种行式列表页: 按交易所分组表格 + 搜索/交易所 tab + 60s 自动刷新。
+    数据全部来自后台快照 _LIST_SNAP(请求路径零计算零 HTTP)。"""
+    global _LIST_VIEW_TS
+    _LIST_VIEW_TS = time.time()
+    _ensure_snap_thread()
+
+    groups, src_label = _pool_groups()
+    with _SNAP_LOCK:
+        snap = dict(_LIST_SNAP)
+    snap_ts = _LIST_SNAP_TS
+
     ex_tabs = '<button data-ex="" onclick="sqEx(\'\')" class="active">全部</button>'
     for ex, name, _ in groups:
         ex_tabs += f'<button data-ex="{html.escape(ex)}" onclick="sqEx(\'{ex}\')">{html.escape(name)}</button>'
 
-    cards_html = ""
+    tables_html = ""
+    total_rows = 0
     for ex, name, items in groups:
-        card_rows = ""
-        for it in items:
-            card_rows += (
-                f'<a class="sq-card" href="?symbol={html.escape(it["symbol"])}">'
-                f'<div class="nm">{html.escape(it["name"])}</div>'
-                f'<div class="code">{html.escape(it["symbol"])}</div></a>'
+        rows_html = ""
+        for i, it in enumerate(items, 1):
+            r = snap.get(it["symbol"])
+            if r is None:
+                r = {"symbol": it["symbol"], "name": it["name"], "update": "", "price": None,
+                     "ma20": None, "ma20_dir": "", "ma60": None, "ma60_dir": "",
+                     "bup": None, "bup_dir": "", "blw": None, "blw_dir": "",
+                     "vol_now": None, "oi_now": None, "vol5": None, "vol10": None, "vol55": None,
+                     "oi5": None, "oi10": None, "oi55": None, "pats": [], "note": "快照预热中…"}
+            sym_attr = html.escape(it["symbol"], quote=True)
+            rows_html += (
+                f'<tr title="点击查看短线量化详情" onclick="sqRowGo(\'{sym_attr}\')">'
+                f'<td>{i}</td>'
+                f'<td class="left"><span class="nm">{html.escape(r.get("name") or it["name"])}</span>'
+                f' <span class="code">{html.escape(it["symbol"])}</span></td>'
+                f'<td>{html.escape(r.get("update") or "—")}</td>'
+                f'<td>{_cell_dir(r.get("price"), "flat", 2)}</td>'
+                f'<td>{_cell_dir(r.get("ma20"), r.get("ma20_dir", ""))}</td>'
+                f'<td>{_cell_dir(r.get("ma60"), r.get("ma60_dir", ""))}</td>'
+                f'<td>{_cell_dir(r.get("bup"), r.get("bup_dir", ""))}</td>'
+                f'<td>{_cell_dir(r.get("blw"), r.get("blw_dir", ""))}</td>'
+                f'<td>{_cell_vol_oi(r.get("vol_now"), r.get("oi_now"))}</td>'
+                f'<td>{_cell_vol_oi(r.get("vol5"), r.get("oi5"))}</td>'
+                f'<td>{_cell_vol_oi(r.get("vol10"), r.get("oi10"))}</td>'
+                f'<td>{_cell_vol_oi(r.get("vol55"), r.get("oi55"))}</td>'
+                f'<td>{_cell_pats(r.get("pats") or [])}{"<br>" if r.get("pats") and r.get("note") else ""}'
+                f'<span class="s">{html.escape(r.get("note") or "")}</span></td>'
+                f'</tr>'
             )
-        cards_html += f'<div class="sq-group" data-group="{html.escape(ex)}"><h3>{html.escape(name)}</h3><div class="sq-grid">{card_rows}</div></div>'
+            total_rows += 1
+        tables_html += (
+            f'<div class="sq-group" data-group="{html.escape(ex)}">'
+            f'<h3>{html.escape(name)} <span class="s">({len(items)})</span></h3>'
+            f'<table class="sq-table"><thead><tr>'
+            f'<th>序号</th><th class="left">合约名称</th><th>更新时间</th><th>最新价格</th>'
+            f'<th>MA20</th><th>MA60</th><th>BOLL上轨</th><th>BOLL下轨</th>'
+            f'<th>当日 量/仓</th><th>5日均 量/仓</th><th>10日均 量/仓</th><th>55日均 量/仓</th>'
+            f'<th>技术形态</th>'
+            f'</tr></thead><tbody>{rows_html}</tbody></table></div>'
+        )
 
+    if snap_ts:
+        snap_label = "快照 %s" % time.strftime("%H:%M:%S", time.localtime(snap_ts))
+    else:
+        total_pool = sum(len(items) for _, _, items in groups)
+        snap_label = ("预热中 %d/%d(盘中进程繁忙, 首轮约数分钟)" % (len(snap), total_pool)) if snap else "预热中(首轮约数分钟)"
     doc = _OPT_SPECIAL_STYLE + _SQ_STYLE + _MINI_SCRIPT
     doc += '<!DOCTYPE html><html lang="zh"><head><meta charset="UTF-8"><title>短线量化 - 期货列表</title></head><body>'
     doc += '<div class="opt-page">'
     doc += '<div class="page-title">短线量化</div>'
-    doc += '<div class="page-sub">选择期货品种，查看其连续主力合约的短线行情识别与入场信号</div>'
-    doc += '<div class="sq-search"><input id="sqSearch" placeholder="搜索品种名称或代码，如 沪铜 / cu" oninput="sqTextFilter()"></div>'
+    doc += '<div class="page-sub">主连日K口径 · 品种范围: %s · 点击行查看行情识别与入场信号详情</div>' % html.escape(src_label)
+    doc += ('<div class="sq-search"><input id="sqSearch" placeholder="搜索品种名称或代码，如 沪铜 / cu" oninput="sqTextFilter()">'
+            '<label class="sq-meta"><input type="checkbox" id="sqAuto"> 60秒自动刷新</label>'
+            f'<span class="sq-meta">{html.escape(snap_label)}</span></div>')
     doc += f'<div class="sq-ex-tabs" id="sqExTabs">{ex_tabs}</div>'
-    doc += f'<div id="sqList">{cards_html}</div>'
+    doc += f'<div id="sqList">{tables_html}</div>'
+    if not total_rows:
+        doc += '<div class="empty">品种池为空(模板未勾选品种且主连未就绪)，请稍后刷新</div>'
     doc += '</div>'
     doc += shortquant_tabbar("list")
     doc += _SQ_LIST_SCRIPT
@@ -924,4 +1381,5 @@ def register_routes(app, slots, default_key, get_slot=None):
 
     app.add_url_rule("/shortquant", view_func=short_quant_page, methods=["GET"])
     app.add_url_rule("/shortquant/api/signal", view_func=api_short_quant_signal, methods=["GET"])
+    _ensure_snap_thread()
     print("[短线量化] 路由已注册: /shortquant, /shortquant/api/signal")

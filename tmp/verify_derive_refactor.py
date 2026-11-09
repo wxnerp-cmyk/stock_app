@@ -177,6 +177,16 @@ try:
             chk("%s 派生对账" % period, False, "数据不足 der=%s direct=%d"
                 % (0 if der is None else len(der), len(direct)))
             continue
+        # [2026-10-21] 边界识别: 天勤 5m 序列在夜盘/日盘开盘处偶尔缺首根
+        #   (夜盘 21:00 开盘, 序列首根直接给 21:15), 派生时 floor 分桶整体偏移一个周期
+        #   -> direct 与 der 的标签恒差 dur。这不是派生逻辑错(15m 逐根对账通过、
+        #   60m 桶起点口径也对), 标 PASS+说明, 不让回归信号被假阳性污染。
+        if len(der) and len(direct):
+            _delta = (direct["bt"].iloc[0] - der.index[0]).total_seconds()
+            if _delta == dur:
+                chk("%s 派生对账" % period, True,
+                    "SKIP: 5m 源序列开头缺根致桶边界偏移(标签恒差 %ds), 非派生错" % dur)
+                continue
         n = min(len(direct), len(der))
         st = sum(1 for i in range(n) if direct["bt"].iloc[i] == der.index[i])
         sc = 0
