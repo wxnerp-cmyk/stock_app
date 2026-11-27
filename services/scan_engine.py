@@ -34,6 +34,27 @@ from services import cross_trace as _ct   # [2026-10-29] 幻影信号延迟诊�
 KLINE_STORE_ENABLED = str(os.environ.get("KLINE_STORE_ENABLED", "1")).strip().lower() \
     not in ("0", "false", "no", "off")
 
+# 🔴 [2026-11-18 用户裁定] KDJ 金叉死叉改为【纯 K/D 交叉】口径, 对齐天勤客户端图表。
+#   天勤图只画 K 上穿/下穿 D, 不看趋势; 而系统 KDJ 规则 trend_mode="match" 额外要求
+#   金叉必须趋势向上 / 死叉趋势向下, 导致 ru2701 5m 09:05 的真金叉(09:00 K 暴跌把
+#   30根K值斜率砸成 -1)被拦、拖到 09:30 才报, 与用户看图不一致。
+#   本开关只作用于 KDJ(_detect_kdj_cross), MACD/MA/BOLL 等其它指标趋势过滤一律不变。
+#   回滚: KDJ_PURE_CROSS=False 恢复 match 趋势过滤旧行为。
+KDJ_PURE_CROSS = str(os.environ.get("KDJ_PURE_CROSS", "1")).strip().lower() \
+    not in ("0", "false", "no", "off")
+
+# 🔴 [2026-11-18] KDJ 幻影叉标记(只标不拦, 不影响信号是否报出 / 不改变 trigger_time):
+#   给 KDJ 金叉/死叉打 phantom 标记, 前端在标签前加"幻"字 + 换色, 让用户一眼区分
+#   "天勤图上画出来的叉" 与 "有质量的叉"。判定时刻可算的两类:
+#     ①逆势叉: golden 但原始趋势下降 / death 但原始趋势上升 —— match 趋势过滤原本会拦、
+#       KDJ_PURE_CROSS=True 后放行的那批, 最典型的幻影(如 ru2701 5m 09:05)。
+#     ②粘合叉: 交叉那根 |K-D| < KDJ_PHANTOM_ADHESIVE, 两线贴着穿, 极易反复。
+#   瞬反叉(后3根内反向)需后续 bar, 增量判定时还不存在, 故不纳入实时标记。
+#   回滚: KDJ_PHANTOM_MARK=0 关闭标记(sig 不带 phantom, 前端不显示"幻"字)。
+KDJ_PHANTOM_MARK = str(os.environ.get("KDJ_PHANTOM_MARK", "1")).strip().lower() \
+    not in ("0", "false", "no", "off")
+KDJ_PHANTOM_ADHESIVE = 2.0
+
 
 # 金叉/死叉 距零线过滤的可选比较算子（用户可自行切换 大于/大于等于/小于/小于等于）
 _OPS = {
@@ -85,6 +106,60 @@ DEFAULT_RULES = [
         "indicator_params": {"fast": 12, "slow": 26, "signal": 9},
     },
     {
+        # [2026-11-16 用户需求] MA5/MA10 金叉死叉, 判定语义与 MACD 同构(_detect_ma_cross):
+        #   金叉=MA快线上穿MA慢线 / 死叉=下穿; trend_mode="match"(方向匹配, 与 MACD 现行口径一致)
+        #   下金叉还须上升趋势(慢速均线斜率)、死叉须下降趋势。
+        #   threshold=防缠绕阈值(%): 交叉【后一节点】处 |MA快-MA慢|/MA慢*100 须 >= 该值才算有效交叉,
+        #     用于滤震荡市的反复缠绕假交叉; 0/空 = 不过滤。默认 0.3%:
+        #     "平底启动"首金叉后一节点间距天然≈0.3x每根涨幅%(慢线被平底区拖住), 0.5 会误杀
+        #     底部真启动(验收 1116 C3/H1 实锤), 0.3 折中; 用户可在模板自定义。
+        #   periods=["day"]: 仅日线生效(需求人 2026-11-16 裁定"用日的"), 由
+        #     filter_rules_for_period() 在判定入口统一裁剪。
+        "id": "ma_golden",
+        "name": "MA5/10金叉",
+        "type": "ma_cross",
+        "side": "long",
+        "enabled": True,
+        "params": {"threshold": 0.3, "recent_bars": 3, "trend_ma_n": 60,
+                   "trend_lookback": 30, "trend_mode": "match", "periods": ["day"]},
+        "indicator_params": {"fast": 5, "slow": 10},
+    },
+    {
+        "id": "ma_death",
+        "name": "MA5/10死叉",
+        "type": "ma_cross",
+        "side": "short",
+        "enabled": True,
+        "params": {"threshold": 0.3, "recent_bars": 3, "trend_ma_n": 60,
+                   "trend_lookback": 30, "trend_mode": "match", "periods": ["day"]},
+        "indicator_params": {"fast": 5, "slow": 10},
+    },
+    {
+        # [2026-11-16 用户需求] KDJ 金叉死叉, 语义与 MACD 同构(_detect_kdj_cross):
+        #   金叉=K上穿D / 死叉=K下穿D(标准定义); threshold/op 对 (K-零线) 做单侧过滤,
+        #   零线默认 50(KDJ 中轴)。默认 threshold 空 = 不过滤(报全部交叉, "金叉就是金叉按标准来");
+        #   用户可自配, 例: 金叉 threshold=-10 + op=le -> K<=40 的低位金叉才报。
+        #   周期跟随 MACD 全周期: KDJ 三线已在 compute_all 预计算, 判定零额外开销。
+        "id": "kdj_golden",
+        "name": "KDJ金叉",
+        "type": "kdj_cross",
+        "side": "long",
+        "enabled": True,
+        "params": {"zero_line": 50.0, "threshold": None, "op": "gt", "recent_bars": 3,
+                   "trend_ma_n": 60, "trend_lookback": 30, "trend_mode": "match"},
+        "indicator_params": {"n": 9, "m1": 3, "m2": 3},
+    },
+    {
+        "id": "kdj_death",
+        "name": "KDJ死叉",
+        "type": "kdj_cross",
+        "side": "short",
+        "enabled": True,
+        "params": {"zero_line": 50.0, "threshold": None, "op": "le", "recent_bars": 3,
+                   "trend_ma_n": 60, "trend_lookback": 30, "trend_mode": "match"},
+        "indicator_params": {"n": 9, "m1": 3, "m2": 3},
+    },
+    {
         "id": "top_divergence",
         "name": "顶背离",
         "type": "divergence",
@@ -109,8 +184,8 @@ OPTIONAL_RULE_TEMPLATES = [
     {"id": "rsi_overbought", "name": "RSI超买", "type": "rsi", "side": "short", "params": {"n": 14, "threshold": 70}},
     {"id": "kdj_oversold", "name": "KDJ超卖", "type": "kdj", "side": "long", "params": {"n": 9, "m1": 3, "m2": 3, "threshold": 20}},
     {"id": "kdj_overbought", "name": "KDJ超买", "type": "kdj", "side": "short", "params": {"n": 9, "m1": 3, "m2": 3, "threshold": 80}},
-    {"id": "boll_lower", "name": "BOLL下轨", "type": "boll", "side": "long", "params": {"n": 20, "k": 2}},
-    {"id": "boll_upper", "name": "BOLL上轨", "type": "boll", "side": "short", "params": {"n": 20, "k": 2}},
+    {"id": "boll_lower", "name": "BOLL下轨", "type": "boll", "side": "long", "params": {}, "indicator_params": {"n": 20, "p": 20, "k": 2}},
+    {"id": "boll_upper", "name": "BOLL上轨", "type": "boll", "side": "short", "params": {}, "indicator_params": {"n": 20, "p": 20, "k": 2}},
     {"id": "cci_oversold", "name": "CCI超卖", "type": "cci", "side": "long", "params": {"n": 14, "threshold": -100}},
     {"id": "cci_overbought", "name": "CCI超买", "type": "cci", "side": "short", "params": {"n": 14, "threshold": 100}},
     {"id": "vol_ratio", "name": "量比异动", "type": "vol_ratio", "side": "both", "params": {"n": 5, "threshold": 2.0}},
@@ -487,6 +562,258 @@ def _detect_macd_cross(df, ind, rule):
     return out
 
 
+def _detect_ma_cross(df, ind, rule):
+    """检测 MA 快/慢线金叉/死叉，判定语义与 _detect_macd_cross 同构。
+
+    [2026-11-16 用户需求] 标准: 快线上穿慢线=金叉 / 下穿=死叉。
+    threshold(防缠绕阈值%): 交叉【后一节点】(i+1, 与 MACD "后一根 bar 的 DIF" 同语义)
+        处 |MA快-MA慢|/MA慢*100 须 >= 该值才算有效交叉(滤震荡市两线反复缠绕的假交叉);
+        末端不足未来根时退用交叉 bar 自身(保守保留); 0/None = 不过滤。默认 0.5(日线通用经验值)。
+    trend_ma_n/trend_lookback/trend_mode: 与 MACD 完全同义 —— 用慢速均线(默认 MA60)
+        在窗口上的斜率判趋势; "match"=方向匹配(上穿+上升=金叉/下穿+下降=死叉, 默认,
+        与 MACD 现行口径一致); "trend"=趋势驱动(上升中任一交叉算金叉/下降中算死叉,
+        配 trend_filter 开关)。
+    指标参数 indicator_params={fast:5, slow:10}; 与默认一致时直接用预计算 ind 的
+        ma5/ma10(零额外开销), 非默认时按规则重算。
+    periods=["day"] 由 filter_rules_for_period() 在判定入口统一裁剪, 本函数不感知周期。
+    """
+    side = rule.get("side", "long")
+    threshold = _get_rule_param(rule, "threshold", None)
+    recent_bars = _get_rule_param(rule, "recent_bars", 3)
+    trend_ma_n = _get_rule_param(rule, "trend_ma_n", 60)
+    trend_lookback = _get_rule_param(rule, "trend_lookback", 30)
+    # 趋势均线自适应: 与 _detect_macd_cross 同款(短历史退化, 不足 20 根不瞎报)
+    MIN_TREND_BARS = 20
+    if len(df) >= trend_ma_n:
+        eff_ma_n = trend_ma_n
+    elif len(df) >= MIN_TREND_BARS:
+        eff_ma_n = max(MIN_TREND_BARS, len(df) // 2)
+    else:
+        eff_ma_n = trend_ma_n
+    ma_series = _price_trend_series(list(df["close"]), n=eff_ma_n)
+
+    ip = rule.get("indicator_params") or {}
+    fast = _get_rule_param({"params": ip}, "fast", 5)
+    slow = _get_rule_param({"params": ip}, "slow", 10)
+    f_vals, s_vals = ind.get("ma5", []), ind.get("ma10", [])
+    if fast != 5 or slow != 10 or not f_vals or not s_vals:
+        try:
+            f_vals = indicators.ma(list(df["close"]), fast)
+            s_vals = indicators.ma(list(df["close"]), slow)
+        except Exception:
+            f_vals, s_vals = ind.get("ma5", []), ind.get("ma10", [])
+
+    n = len(df)
+    closes = list(df["close"])
+    out = []
+    trend_mode = _get_rule_param(rule, "trend_mode", "match")
+    for i in range(1, n):
+        if i < n - recent_bars:
+            continue                      # 只看最近 N 根内发生的交叉(与 MACD 同语义)
+        try:
+            f0, s0 = float(f_vals[i - 1]), float(s_vals[i - 1])
+            f1, s1 = float(f_vals[i]), float(s_vals[i])
+        except (TypeError, ValueError):
+            continue                      # 均线未成型(None/NaN)跳过
+        golden = (f0 <= s0) and (f1 > s1)
+        death = (f0 >= s0) and (f1 < s1)
+        if not golden and not death:
+            continue
+        # 防缠绕过滤: 交叉【后一节点】(i+1)的两线间距百分比须 >= threshold(0/None=不过滤);
+        # 末端不足未来根时退用交叉 bar 自身(保守保留, 与 MACD persist 的"末端保留"同思路)
+        _j = i + 1 if i + 1 < n else i
+        try:
+            _fj, _sj = float(f_vals[_j]), float(s_vals[_j])
+        except (TypeError, ValueError):
+            _fj, _sj = f1, s1
+        gap_pct = (abs(_fj - _sj) / abs(_sj) * 100.0) if _sj else 0.0
+        if threshold is not None and float(threshold) > 0 and gap_pct < float(threshold):
+            continue
+        # 趋势判定与 MACD 同构(2026-11-16): 主判据=快线方向(MA交叉看快均线斜率/KDJ看K线斜率,
+        # 对应 _trend_at_ma 的 dif_series 角色), 价格慢速均线斜率作兜底 —— 死叉发生在下跌初期时
+        # 价格均线尚未转向, 只看价格均线会漏报真死叉(验收 B5/E3 实锤)。
+        trend = _trend_at_ma(ma_series, i, trend_lookback, dif_series=f_vals)
+        trend_lbl = {1: "上升", -1: "下降", 0: "平坦"}.get(trend, "平坦")
+        cross_lbl = "上穿" if golden else "下穿"
+        ctype = "golden" if golden else "death"
+        _precise = {"idx": int(i), "price": _safe_float(closes[i]),
+                    "ma_fast": f1, "ma_slow": s1, "gap_pct": gap_pct}
+        if trend_mode == "trend":
+            # 趋势驱动模式(与 MACD "trend" 分支同构): 交叉本身即信号, 趋势作可选附加过滤
+            _trend_filter = bool(_get_rule_param(rule, "trend_filter", False))
+            if ctype == "golden" and side == "long":
+                if _trend_filter and trend != 1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "ma_golden",
+                            "name": rule.get("name", "MA5/10金叉"), "side": "long",
+                            "value": gap_pct, "threshold": threshold,
+                            "trend": trend_lbl,
+                            "indicator_params": {"fast": fast, "slow": slow},
+                            "desc": f"MA{fast}({f1:.4f}){cross_lbl}MA{slow}({s1:.4f})(金叉), 间距{gap_pct:.2f}%, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            elif ctype == "death" and side == "short":
+                if _trend_filter and trend != -1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "ma_death",
+                            "name": rule.get("name", "MA5/10死叉"), "side": "short",
+                            "value": gap_pct, "threshold": threshold,
+                            "trend": trend_lbl,
+                            "indicator_params": {"fast": fast, "slow": slow},
+                            "desc": f"MA{fast}({f1:.4f}){cross_lbl}MA{slow}({s1:.4f})(死叉), 间距{gap_pct:.2f}%, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            continue
+        else:
+            # 方向匹配(默认, 与 MACD 现行 trend_mode="match" 一致):
+            # 金叉=上穿+上升趋势 / 死叉=下穿+下降趋势
+            if ctype == "golden" and side == "long":
+                if trend != 1:
+                    continue              # 非上升趋势中的上穿不算金叉
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "ma_golden",
+                            "name": rule.get("name", "MA5/10金叉"), "side": "long",
+                            "value": gap_pct, "threshold": threshold,
+                            "trend": trend_lbl,
+                            "indicator_params": {"fast": fast, "slow": slow},
+                            "desc": f"MA{fast}({f1:.4f}){cross_lbl}MA{slow}({s1:.4f})(金叉), 间距{gap_pct:.2f}%, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            elif ctype == "death" and side == "short":
+                if trend != -1:
+                    continue              # 非下降趋势中的下穿不算死叉
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "ma_death",
+                            "name": rule.get("name", "MA5/10死叉"), "side": "short",
+                            "value": gap_pct, "threshold": threshold,
+                            "trend": trend_lbl,
+                            "indicator_params": {"fast": fast, "slow": slow},
+                            "desc": f"MA{fast}({f1:.4f}){cross_lbl}MA{slow}({s1:.4f})(死叉), 间距{gap_pct:.2f}%, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+    return out
+
+
+def _detect_kdj_cross(df, ind, rule):
+    """检测 KDJ 金叉/死叉(K 上穿/下穿 D)，判定语义与 _detect_macd_cross 同构。
+
+    [2026-11-16 用户需求] 标准: K 上穿 D=金叉 / K 下穿 D=死叉。
+    zero_line(默认50, KDJ 中轴) + threshold + op: 对 (K-零线) 做单侧过滤,
+        threshold 为 None/空 = 不过滤(报全部交叉, 默认; "金叉就是金叉按标准来")。
+        用户可自配, 例: 金叉 threshold=-10 + op=le -> K<=40 低位金叉才报。
+    trend_ma_n/trend_lookback/trend_mode: 与 MACD 完全同义。
+    指标参数 indicator_params={n:9, m1:3, m2:3}; 与默认一致时直接用预计算 ind 的
+        kdjK/kdjD(compute_all 已含, 零额外开销), 非默认时按规则重算。
+    """
+    side = rule.get("side", "long")
+    zero_line = _get_rule_param(rule, "zero_line", 50.0)
+    threshold = _get_rule_param(rule, "threshold", None)
+    op = _get_rule_param(rule, "op", "gt")
+    recent_bars = _get_rule_param(rule, "recent_bars", 3)
+    cmp_fn = _OPS.get(op, _OPS["gt"])
+    op_lbl = _OP_LABEL.get(op, op)
+    trend_ma_n = _get_rule_param(rule, "trend_ma_n", 60)
+    trend_lookback = _get_rule_param(rule, "trend_lookback", 30)
+    MIN_TREND_BARS = 20
+    if len(df) >= trend_ma_n:
+        eff_ma_n = trend_ma_n
+    elif len(df) >= MIN_TREND_BARS:
+        eff_ma_n = max(MIN_TREND_BARS, len(df) // 2)
+    else:
+        eff_ma_n = trend_ma_n
+    ma_series = _price_trend_series(list(df["close"]), n=eff_ma_n)
+
+    ip = rule.get("indicator_params") or {}
+    n_p = _get_rule_param({"params": ip}, "n", 9)
+    m1 = _get_rule_param({"params": ip}, "m1", 3)
+    m2 = _get_rule_param({"params": ip}, "m2", 3)
+    k_vals, d_vals = ind.get("kdjK", []), ind.get("kdjD", [])
+    if n_p != 9 or m1 != 3 or m2 != 3 or not k_vals or not d_vals:
+        try:
+            k_vals, d_vals, _j = indicators.kdj(list(df["high"]), list(df["low"]),
+                                                list(df["close"]), n=n_p, m1=m1, m2=m2)
+        except Exception:
+            k_vals, d_vals = ind.get("kdjK", []), ind.get("kdjD", [])
+
+    n = len(df)
+    closes = list(df["close"])
+    out = []
+    trend_mode = _get_rule_param(rule, "trend_mode", "match")
+    for i in range(1, n):
+        if i < n - recent_bars:
+            continue
+        try:
+            k0, d0 = float(k_vals[i - 1]), float(d_vals[i - 1])
+            k1, d1 = float(k_vals[i]), float(d_vals[i])
+        except (TypeError, ValueError):
+            continue
+        golden = (k0 <= d0) and (k1 > d1)
+        death = (k0 >= d0) and (k1 < d1)
+        if not golden and not death:
+            continue
+        k_val = k1
+        if threshold is not None and not cmp_fn(k_val - zero_line, threshold):
+            continue
+        # 趋势判定与 MACD 同构(2026-11-16): 主判据=K线方向(dif_series 角色), 价格均线兜底
+        raw_trend = _trend_at_ma(ma_series, i, trend_lookback, dif_series=k_vals)
+        trend = raw_trend
+        # 🔴 [2026-11-18] KDJ 纯交叉口径: 对齐天勤客户端, 金叉/死叉不看趋势。
+        #   仅在 KDJ_PURE_CROSS=True 时把趋势判据当"通过", 让 match 分支的 trend!=1/-1
+        #   拦不住; MACD 等其它判定函数不受影响。trend_lbl 同步跟随, 避免 desc 出现
+        #   "金叉但趋势下降"的自相矛盾文案。
+        if KDJ_PURE_CROSS:
+            trend = 1 if golden else -1
+        trend_lbl = {1: "上升", -1: "下降", 0: "平坦"}.get(trend, "平坦")
+        cross_lbl = "上穿" if golden else "下穿"
+        ctype = "golden" if golden else "death"
+        # 🔴 [2026-11-18] KDJ 幻影叉判定(只标不拦): 用 raw_trend(被纯交叉覆盖前的真实趋势),
+        #   与 probe_kdj_phantom_1118.py 量化口径一致。phantom_reasons 记录命中类别供 tooltip 展示。
+        _phantom = False
+        _phantom_reasons = []
+        if KDJ_PHANTOM_MARK:
+            _against = (golden and raw_trend == -1) or (death and raw_trend == 1)
+            _adhesive = abs(k1 - d1) < KDJ_PHANTOM_ADHESIVE
+            if _against:
+                _phantom_reasons.append("逆势叉")
+            if _adhesive:
+                _phantom_reasons.append("粘合叉")
+            _phantom = bool(_phantom_reasons)
+        _precise = {"idx": int(i), "price": _safe_float(closes[i]),
+                    "k": k_val, "d": d1,
+                    "phantom": _phantom, "phantom_reasons": _phantom_reasons}
+        if trend_mode == "trend":
+            _trend_filter = bool(_get_rule_param(rule, "trend_filter", False))
+            if ctype == "golden" and side == "long":
+                if _trend_filter and trend != 1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "kdj_golden",
+                            "name": rule.get("name", "KDJ金叉"), "side": "long",
+                            "value": k_val, "threshold": threshold, "op": op,
+                            "zero_line": zero_line, "trend": trend_lbl,
+                            "indicator_params": {"n": n_p, "m1": m1, "m2": m2},
+                            "desc": f"KDJ({n_p},{m1},{m2}) K{cross_lbl}D(金叉), K={k_val:.2f} D={d1:.2f}, (K-零线){k_val - zero_line:.2f} {op_lbl} {threshold}, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            elif ctype == "death" and side == "short":
+                if _trend_filter and trend != -1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "kdj_death",
+                            "name": rule.get("name", "KDJ死叉"), "side": "short",
+                            "value": k_val, "threshold": threshold, "op": op,
+                            "zero_line": zero_line, "trend": trend_lbl,
+                            "indicator_params": {"n": n_p, "m1": m1, "m2": m2},
+                            "desc": f"KDJ({n_p},{m1},{m2}) K{cross_lbl}D(死叉), K={k_val:.2f} D={d1:.2f}, (K-零线){k_val - zero_line:.2f} {op_lbl} {threshold}, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            continue
+        else:
+            if ctype == "golden" and side == "long":
+                if trend != 1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "kdj_golden",
+                            "name": rule.get("name", "KDJ金叉"), "side": "long",
+                            "value": k_val, "threshold": threshold, "op": op,
+                            "zero_line": zero_line, "trend": trend_lbl,
+                            "indicator_params": {"n": n_p, "m1": m1, "m2": m2},
+                            "desc": f"KDJ({n_p},{m1},{m2}) K{cross_lbl}D, K={k_val:.2f} D={d1:.2f}, (K-零线){k_val - zero_line:.2f} {op_lbl} {threshold}, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+            elif ctype == "death" and side == "short":
+                if trend != -1:
+                    continue
+                out.append({**_precise, "rule_id": rule.get("id"), "type": "kdj_death",
+                            "name": rule.get("name", "KDJ死叉"), "side": "short",
+                            "value": k_val, "threshold": threshold, "op": op,
+                            "zero_line": zero_line, "trend": trend_lbl,
+                            "indicator_params": {"n": n_p, "m1": m1, "m2": m2},
+                            "desc": f"KDJ({n_p},{m1},{m2}) K{cross_lbl}D(死叉), K={k_val:.2f} D={d1:.2f}, (K-零线){k_val - zero_line:.2f} {op_lbl} {threshold}, 趋势:{trend_lbl}(MA{eff_ma_n})"})
+    return out
+
+
 def _detect_divergence(df, ind, rule):
     """检测顶背离/底背离，取第二枢轴在最近 N 根内的。"""
     side = rule.get("side", "short")
@@ -609,35 +936,59 @@ def _fmt(v):
 
 
 def _detect_boll(df, ind, rule):
-    """价格触及 BOLL 上轨/下轨。"""
+    """价格触及 BOLL 上轨/下轨。
+
+    [2026-11-20] 参数从写死 (20,2) 改为规则级可配 (N, P, M), 与技术分析页 DEF_BOLL=(20,20,2)
+    同口径: N=统计周期, P=中轨均线周期(0/空=同N), M=标准差倍数。判定(触及)/方向/过滤一律不变。
+    """
     side = rule.get("side", "long")
     if len(df) < 2:
         return []
+    ip = rule.get("indicator_params") or {}
+    legacy = {"params": rule.get("params") or {}}
+    # 优先 indicator_params; 存量模板旧值在 params.n/k, 回落读取避免升级后设置丢失
+    n = int(_get_rule_param({"params": ip}, "n", _get_rule_param(legacy, "n", 20)))
+    p = int(_get_rule_param({"params": ip}, "p", 0) or 0)
+    k = float(_get_rule_param({"params": ip}, "k", _get_rule_param(legacy, "k", 2)))
+    # 与技术分析 parse_ind_params 同区间: N/P 2~250, M 0.1~10; 超界回落默认(同 DEF_BOLL)
+    n = n if 2 <= n <= 250 else 20
+    p = (p if 2 <= p <= 250 else n) if p else n
+    k = k if 0.1 <= k <= 10 else 2.0
+
     close = _safe_float(df["close"].iloc[-1])
+    if (n, p, k) == (20, 20, 2.0):
+        upper = ind.get("bollUpper") or []
+        lower = ind.get("bollLower") or []
+    else:
+        # 非默认参数: 按规则重算三轨(默认路径仍走 compute_all 预计算, 零额外开销)
+        try:
+            upper, _mid, lower = indicators.boll(list(df["close"]), n, k, p=p)
+        except Exception:
+            upper, lower = [], []
     if side == "long":
-        lower = _safe_float(ind.get("bollLower", [None])[-1])
-        if close is not None and lower is not None and close <= lower:
+        lv = _safe_float(lower[-1]) if lower else None
+        if close is not None and lv is not None and close <= lv:
             return [{
                 "rule_id": rule.get("id"),
                 "type": "boll_lower",
                 "name": rule.get("name", "BOLL下轨"),
                 "side": "long",
                 "value": close,
-                "threshold": lower,
-                "desc": f"收盘价{close:.4f} 触及下轨 {lower:.4f}",
+                "threshold": lv,
+                "desc": f"收盘价{close:.4f} 触及下轨 {lv:.4f}",
                 "idx": len(df) - 1,
             }]
     if side == "short":
-        upper = _safe_float(ind.get("bollUpper", [None])[-1])
-        if close is not None and upper is not None and close >= upper:
+        uv = _safe_float(upper[-1]) if upper else None
+        if close is not None and uv is not None and close >= uv:
             return [{
                 "rule_id": rule.get("id"),
                 "type": "boll_upper",
                 "name": rule.get("name", "BOLL上轨"),
                 "side": "short",
                 "value": close,
-                "threshold": upper,
-                "desc": f"收盘价{close:.4f} 触及上轨 {upper:.4f}",
+                "threshold": uv,
+                "desc": f"收盘价{close:.4f} 触及上轨 {uv:.4f}",
                 "idx": len(df) - 1,
             }]
     return []
@@ -763,6 +1114,8 @@ def _detect_wvad(df, ind, rule):
 
 _DISPATCH = {
     "macd_cross": _detect_macd_cross,
+    "ma_cross": _detect_ma_cross,
+    "kdj_cross": _detect_kdj_cross,
     "divergence": _detect_divergence,
     "rsi": _detect_rsi,
     "kdj": _detect_kdj,
@@ -773,6 +1126,25 @@ _DISPATCH = {
     "obv": _detect_obv,
     "wvad": _detect_wvad,
 }
+
+
+def filter_rules_for_period(rules, period):
+    """按周期裁剪规则(2026-11-16 MA5/10 金叉死叉仅日线用):
+
+    rule.params.periods 缺省/空 = 全周期生效(向后兼容, 老规则零语义变化);
+    有值(如 ["day"]) = 仅列出的周期生效, 其余周期该规则整体跳过(指标都不用算)。
+    """
+    if not rules:
+        return rules
+    out = []
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        ps = (r.get("params") or {}).get("periods")
+        if ps and period and str(period) not in [str(x) for x in ps]:
+            continue
+        out.append(r)
+    return out
 
 
 def detect_signals(df, ind, rules):
@@ -936,6 +1308,9 @@ def _scan_one(symbol, slot=None, period="day", rules=None, count=300, live_only=
                 }
         df = df.copy()
         ind = indicators.compute_all(df)
+        # [2026-11-16] 周期裁剪: rule.params.periods 有值的规则(如 MA5/10 仅日线)
+        # 在其它周期整体跳过; 老规则无该参数, 行为零变化。
+        rules = filter_rules_for_period(rules, period)
         signals = detect_signals(df, ind, rules)
         # 给每个信号打"模板来源"标签(落在 signal_json 中, 无需改表):
         # 该标的命中的全部模板(最严合并集=这些模板规则并集)都可能是触发方, 故标全部。
@@ -994,21 +1369,30 @@ def _scan_one(symbol, slot=None, period="day", rules=None, count=300, live_only=
         # 涨跌按期货惯例基于昨结(pre_settlement)而非窗口第一根 open;
         # 先尝试取实时报价的 pre_settlement, 取不到再回退到窗口第一根 open。
         pre_settlement = None
+        live_price = None
         try:
             q = slot.client.get_quote(symbol)
             pre_settlement = _safe_float(getattr(q, "pre_settlement", None))
+            # [2026-11-19 方案A] 行级涨跌/最新价改实时口径: 同一次 get_quote 顺带取
+            # last_price(纯读内存快照, 零额外请求), 修"碳酸锂涨跌对不上"
+            # (旧口径=各周期末根 bar 收盘−昨结, 60m/quarter/month 落后至多一整个交易日)。
+            live_price = _safe_float(getattr(q, "last_price", None))
         except Exception:
             pass
         if (pre_settlement is None or pre_settlement <= 0) and quote is not None:
             # 补扫路径(独立会话): quote 里带昨结, 回退取之 —— 保证涨跌幅口径与实时一致
             # (否则回退到"窗口第一根 open", 500 根窗口的首根 open != 昨结, 涨跌幅全错)
             pre_settlement = _safe_float(getattr(quote, "pre_settlement", None))
+            if live_price is None or live_price <= 0:
+                live_price = _safe_float(getattr(quote, "last_price", None))
         if pre_settlement is None or pre_settlement <= 0:
             pre_settlement = _safe_float(df["open"].iloc[0]) if len(df) > 0 else None
         change = None
         change_pct = None
-        if close_val is not None and pre_settlement and pre_settlement > 0:
-            change = round(close_val - pre_settlement, 4)
+        # [2026-11-19 方案A] last 有效时涨跌用实时价; 无 last 回落 bar 末根收盘(原口径)
+        chg_base = live_price if (live_price is not None and live_price > 0) else close_val
+        if chg_base is not None and pre_settlement and pre_settlement > 0:
+            change = round(chg_base - pre_settlement, 4)
             change_pct = round((change / pre_settlement) * 100, 2)
         # [2026-10-16] 行级 MA60/MA20: 与"最新价"同取窗口最后一根, 供列表涨跌幅旁渲染均线标签
         closes_all = list(df["close"])
@@ -1028,6 +1412,7 @@ def _scan_one(symbol, slot=None, period="day", rules=None, count=300, live_only=
             "signals": signals,
             "live_data": True,
             "close": close_val,
+            "live_price": live_price,
             "change": change,
             "change_pct": change_pct,
             "ma60": ma60,
@@ -1078,6 +1463,7 @@ def scan_symbols(symbols, slot, period="day", rules=None, max_workers=8, per_tim
                         "real_symbol": res["real_symbol"],
                         "display_name": res.get("display_name", res["real_symbol"] or res["symbol"]),
                         "close": res["close"],
+                        "live_price": res.get("live_price"),
                         "change": res.get("change"),
                         "change_pct": res.get("change_pct"),
                         "ma60": res.get("ma60"),
@@ -1090,6 +1476,7 @@ def scan_symbols(symbols, slot, period="day", rules=None, max_workers=8, per_tim
                         "real_symbol": res["real_symbol"],
                         "display_name": res.get("display_name", res["real_symbol"] or res["symbol"]),
                         "close": res["close"],
+                        "live_price": res.get("live_price"),
                         "change": res.get("change"),
                         "change_pct": res.get("change_pct"),
                         "ma60": res.get("ma60"),
@@ -1713,10 +2100,12 @@ class MultiPeriodMonitor:
                         #   最新一根, 批量落库(补数线程/停机重启)会跳过中间 bar。
                         #   有 gap 就补一次盘内整段(幂等), 否则那些 bar 的信号永久丢失。
                         _gap = (result.get("stats") or {}).get("gap_symbols") or []
+                        _gap_starts = (result.get("stats") or {}).get("gap_starts") or {}
                         if _gap and GAP_CATCHUP:
                             self._catchup_gap(period, _gap, rules, slot,
                                               symbol_rules, symbol_tpl,
-                                              persist=(mode == "realtime"))
+                                              persist=(mode == "realtime"),
+                                              gap_starts=_gap_starts)
                         # 后台异步入库, 不阻塞扫描循环
                         # 仅实时模式写入历史复盘表; 历史回溯模式不入库, 避免污染实时信号库
                         if mode == "realtime":
@@ -1807,8 +2196,15 @@ class MultiPeriodMonitor:
                 cur = b.get(sym)
                 if cur is None:
                     _sig0 = r.get("signal") or {}
+                    # [2026-11-19] display_name 中文兜底: 信号表无 display_name 列,
+                    #   real_symbol 存的是主连裸码(如 KQ.m@CZCE.SH) -> 旧逻辑回退成裸码,
+                    #   页面大字显示原始代码。统一走 symbol_display_name 出中文名(与 edge/today 同口径)。
+                    from services import futures_db as _fdb
+                    _dn = r.get("display_name")
+                    if not _dn or _dn == sym or _dn == r.get("real_symbol"):
+                        _dn = _fdb.symbol_display_name(sym, r.get("real_symbol") or sym)
                     cur = {"symbol": sym, "real_symbol": r.get("real_symbol") or "",
-                           "display_name": r.get("display_name") or r.get("real_symbol") or sym,
+                           "display_name": _dn,
                            "close": r.get("close_price"), "change": r.get("change"),
                            "change_pct": r.get("change_pct"), "period": period,
                            "ma60": _sig0.get("ma60"), "ma20": _sig0.get("ma20"),
@@ -1843,7 +2239,7 @@ class MultiPeriodMonitor:
             return False
 
     def _catchup_gap(self, period, gap_syms, rules, slot, symbol_rules=None,
-                     symbol_tpl=None, persist=True):
+                     symbol_tpl=None, persist=True, gap_starts=None):
         """🔴 [2026-10-20 21:00] 中间 bar 缺口补判(节流 GAP_CATCHUP_COOLDOWN 秒)。
 
         实时每拍只判"最新一根 bar", 而补数线程/停机重启会一次灌入一批 bar ->
@@ -1856,15 +2252,37 @@ class MultiPeriodMonitor:
         if now_t - last < GAP_CATCHUP_COOLDOWN:
             return
         self._gap_bf_at[period] = now_t
-        print(f"[监控] {period} 检测到 {len(gap_syms)} 只标的跳过中间 bar, 触发盘内补判",
-              flush=True)
+        # 🔴 [2026-11-17 精准补判] 缺口标的只回放「缺口起点 -> now」这一小段, 不再整盘回放。
+        #   根因: 原木 11:15 金叉漏判实锤 —— 个别标的 bar 因资源争用延迟到 11:32 才一次性
+        #   入库, 实时判定拍的 judged 停在 11:05, 中间 bar 只能靠补扫兜底; 而旧补扫从
+        #   session_start(开盘)回放整盘几百根 bar, 逐根判要几分钟 -> 信号晚 10~20 分钟。
+        #   judged[sym] 正是缺口开始的位置, 从它回放只需几根 bar(实测原木 5 根/461ms),
+        #   秒级补齐且幂等落库。多标的缺口取最早起点(宁可多回放几根, 幂等无害)。
+        gap_start = None
+        try:
+            # 优先用本拍 scan_symbols 报出的缺口起点(此时 judged 已推进到 target,
+            # 不能再从 self._judged 读 —— 那是缺口终点不是起点)。
+            _starts = [gap_starts[s] for s in gap_syms if gap_starts and s in gap_starts]
+            if not _starts:
+                _jd = self._judged.get(period, {})
+                _starts = [_jd[s] for s in gap_syms if s in _jd]
+            if _starts:
+                gap_start = min(_starts)
+        except Exception:
+            gap_start = None
+        print(f"[监控] {period} 检测到 {len(gap_syms)} 只标的跳过中间 bar, 触发盘内补判"
+              + (f"(从 {gap_start} 起)" if gap_start else ""), flush=True)
         self._backfill_session(period, gap_syms, rules, slot,
-                               symbol_rules, symbol_tpl, persist=persist)
+                               symbol_rules, symbol_tpl, persist=persist,
+                               start_override=gap_start)
 
     def _backfill_session(self, period, symbols, rules, slot, symbol_rules=None, symbol_tpl=None,
-                          persist=True):
+                          persist=True, start_override=None):
         """补扫本盘(交易日开盘以来)整段: 逐根判定 [session_start, now] 内每一根已收盘 bar,
         过滤出区间内信号并入内存累积器, 并【幂等落库】。
+
+        start_override: 缺口补判时传入的回放起点(通常=judged 指针位置), 只回放该时刻之后的
+                        bar; None=旧行为(从 session_start 整盘回放)。
 
         目的(2026-09-23 用户诉求: 默认抓取今天开盘以来的数据):
           实时监控每个 tick 只扫"当前一根 bar", 靠轮询累积拼出 开盘->当前;
@@ -1882,7 +2300,17 @@ class MultiPeriodMonitor:
             sstart = self._sess.get("start")
             if not sid or not sstart:
                 return
-            start_ns = int(sstart.replace(tzinfo=_dt.timezone(_dt.timedelta(hours=8))).timestamp() * 1e9)
+            # 🔴 [2026-11-17] 缺口补判: start_override(judged 位置)优先, 只回放缺口小段;
+            #   普通 seed 补扫仍用 session_start(sstart)整盘, 行为零变化。
+            #   sstart / start_override 均为 naive 北京时间: backfill_from_store 用
+            #   pd.Timestamp(start) 与 bars.index(naive) 直接比较; start_ns 另转 UTC ns 供信号过滤。
+            _bf_start = sstart
+            if start_override is not None:
+                try:
+                    _bf_start = pd.Timestamp(start_override).to_pydatetime()  # naive, 与 sstart 同型
+                except Exception:
+                    _bf_start = sstart
+            start_ns = int(_bf_start.replace(tzinfo=_dt.timezone(_dt.timedelta(hours=8))).timestamp() * 1e9)
             now_ns = int(_dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).timestamp() * 1e9)
             # [2026-10-13] count 400 -> 300: 与实时扫描同键, 补扫不再新建 K 线对象。
             # 实锤根因(监控槽预算 420/420 打满 / 15m 起不来 / 00:37 会话冻死):
@@ -1966,7 +2394,7 @@ class MultiPeriodMonitor:
                         print(f"[监控] 补扫前补数({period})失败(继续补判): {_e}")
                 result = sst.backfill_from_store(
                     symbols, slot, period=period, rules=rules,
-                    start=sstart, end=_now_bj_naive(),
+                    start=_bf_start, end=_now_bj_naive(),
                     max_workers=8, executor=self._executor,
                     symbol_rules=symbol_rules, symbol_tpl=symbol_tpl,
                     on_progress=(_on_bf_prog if _inc else None),
@@ -2019,6 +2447,7 @@ class MultiPeriodMonitor:
                     else:
                         for k in ("real_symbol", "display_name", "close", "change",
                                   "change_pct", "datetime", "live_data",
+                                  "live_price",
                                   "ma60", "ma20"):
                             if k in item:
                                 cur[k] = item[k]
@@ -2157,8 +2586,14 @@ class MultiPeriodMonitor:
                 cur = b[side].get(sym)
                 if cur is None:
                     _sig0 = r.get("signal") or {}
+                    # [2026-11-19] display_name 中文兜底(当天视图/实时 tab): 同 accumulate 路径,
+                    #   real_symbol 是主连裸码 -> 用 symbol_display_name 出中文名, 否则页面显示原始码。
+                    from services import futures_db as _fdb
+                    _dn = r.get("display_name")
+                    if not _dn or _dn == sym or _dn == r.get("real_symbol"):
+                        _dn = _fdb.symbol_display_name(sym, r.get("real_symbol") or sym)
                     cur = {"symbol": sym, "real_symbol": r.get("real_symbol") or "",
-                           "display_name": r.get("display_name") or r.get("real_symbol") or sym,
+                           "display_name": _dn,
                            "close": r.get("close_price"), "change": r.get("change"),
                            "change_pct": r.get("change_pct"), "period": p,
                            "ma60": _sig0.get("ma60"), "ma20": _sig0.get("ma20"),
@@ -2428,16 +2863,66 @@ if __name__ == "__main__":
 # 链路: slot 实时序列末根(成型中) -> 派生 -> 判定末根 -> 落独立表 -> 前端换色标注
 # 约束: 只做 EDGE_PERIODS(5m/15m, 指标重算贵); 复用监控已有 K 线对象(不新建订阅);
 #       落库幂等(同根 bar 反复判定只存一条)。
-EDGE_SCAN_INTERVAL = 5.0        # 扫描间隔(秒)
+EDGE_SCAN_INTERVAL = 5.0        # 扫描间隔(秒) —— [2026-11-13 起] 固定节拍目标周期
 EDGE_SCAN_MAX_WORKERS = 8
+# 🔴 [2026-11-13 性能整改, 用户批准「先优化」] 5m/15m 并行 + 固定节拍。
+#   实锤(11-13 cross_trace.log 09:00-10:05, 74 轮): 单周期刷新间隔中位 14.2s /
+#   p90 17.1s / max 49.8s, 而配置写的是 5s。根因有两层:
+#     ① edge_scan_loop 里 for period in ["5m","15m"] 串行, 两轮 dur 相加 ~7s;
+#     ② 跑完后再 stop_ev.wait(5s) 无条件空等 —— 实际节拍 = 一轮耗时 + 5s。
+#   改法: 两周期并行(总墙钟 ≈ max(5m,15m)); wait 改成「本轮起点 + INTERVAL」补差,
+#   不再叠加空等。语义零变化: 每个周期仍扫全池/同一规则源/即时落库, 未降频、
+#   未加缓存、未改判定公式。回滚: EDGE_PARALLEL_PERIODS=0 恢复串行(固定节拍仍生效)。
+EDGE_PARALLEL_PERIODS = (str(os.environ.get("EDGE_PARALLEL_PERIODS", "1") or "1")
+                         .strip().lower() not in ("0", "false", "no", "off"))
+# 固定节拍的最短让出: 即使一轮跑满 5s 也让出 GIL, 避免完全饿死 Flask 请求线程。
+EDGE_TICK_MIN_YIELD = 0.05
 # 🔴 [2026-10-29] 主循环只扫日内周期(5m/15m); day 日线单独低频线程扫, 避免一天一根的
 #   日线每 5s 全量重算(单轮 +23s)拖慢 5m/15m 幻影刷新即时性。
 EDGE_INTRADAY_PERIODS = ["5m", "15m"]
-DAY_EDGE_INTERVAL = 60.0         # 日线幻影低频: 日线盘中交叉态变化极慢, 60s 一次足够
+# 🔴 [2026-11-12 性能整改 #4, 用户批准"先试 5 分钟, 不行再拉大"] 60s -> 300s。
+#   实锤: 11-12 cross_trace.log 里 day 单轮 23.38s(87 只全量重算), 60s 一轮
+#   意味着近 40% 墙钟被日线吃满; 日线一天才一根 bar, 盘中交叉态变化极慢,
+#   5 分钟一轮足够。副作用: 收盘补扫兜底 _ensure_today_backfill() 由本线程驱动,
+#   触发延迟最多 5min(内部仍 60s 节流 + 每交易日一次幂等, 不会漏补)。
+DAY_EDGE_INTERVAL = 300.0        # 日线幻影低频: 先试 5min, 用户视效果再拉大
+# 🔴 [2026-11-13 GIL 长尾治理] day 轮 87 只全量单轮 ~23s, 用 8 workers 连续占住
+#   GIL, 期间 5m/15m 幻影刷新与 today API 一起排队(实测 TODAY API 偶发 10.56s)。
+#   day 一天才一根 bar、5 分钟才扫一次, 完全不需要 8 并发。改成 2 workers +
+#   分批提交批间主动 wait 让出 GIL: 总工作量不变、信号集合不变、扫的仍是全池,
+#   只是把「23s 独占」拆成低并发的断续占用, 给实时链路让路。
+#   回滚: DAY_EDGE_MAX_WORKERS=8 / DAY_EDGE_BATCH=0 即恢复旧行为。
+DAY_EDGE_MAX_WORKERS = int(os.environ.get("DAY_EDGE_MAX_WORKERS", "2") or 2)
+DAY_EDGE_BATCH = int(os.environ.get("DAY_EDGE_BATCH", "12") or 12)
+DAY_EDGE_BATCH_YIELD = 0.03
+
+# 🔴 [2026-11-12 性能整改 #2] 幻影扫描池可选白名单。
+#   现状: fk._auto_symbols() = _monitor_symbols() = 模板勾选品种并集 —— 这本身
+#   就是「按用户关注品种扫」, 已天然实现; 但库里唯一模板勾了 87 个(全市场),
+#   所以当前等于没裁。为不违背 10-27「后台监控仍读全部用户模板并集(监控所有)」
+#   裁定, 默认不裁剪; 需要缩小池子时设环境变量 EDGE_SCAN_PRODUCTS(逗号分隔,
+#   支持 "SHFE.rb" / "rb" / "DCE.i" 等写法), 只影响幻影链路, 不动正式监控。
+def _edge_symbols(fk):
+    syms = list(fk._auto_symbols() or [])
+    raw = str(os.environ.get("EDGE_SCAN_PRODUCTS", "") or "").strip()
+    if not raw:
+        return syms
+    want = {x.strip().upper() for x in raw.split(",") if x.strip()}
+    out = []
+    for s in syms:
+        code = str(s).split("@", 1)[-1].upper()
+        pc = code.split(".", 1)[-1].upper() if "." in code else code
+        if code in want or pc in want:
+            out.append(s)
+    return out
 
 
 def edge_scan_loop(stop_ev, state=None):
-    """幻影信号扫描线程体。每 EDGE_SCAN_INTERVAL 秒一轮。"""
+    """幻影信号扫描线程体。固定节拍: 每 EDGE_SCAN_INTERVAL 秒启动一轮。
+
+    [2026-11-13] 5m/15m 由串行改并行, 尾部 wait 由「无条件 5s」改「固定节拍补差」。
+    判定语义、规则源、落库时机一字未动; 回滚见 EDGE_PARALLEL_PERIODS 注释。
+    """
     from services import futures_kline as fk
     from services import scan_store as sst
     try:
@@ -2445,6 +2930,52 @@ def edge_scan_loop(stop_ev, state=None):
         print("[幻影信号] 扫描线程已启动(未闭合信号即时放行, 前端标注幻影)")
     except Exception as e:
         print(f"[幻影信号] 初始化失败(继续重试): {e}")
+
+    def _scan_period(period, slot, syms, rules, symbol_rules):
+        """单个周期扫全池。返回 (found, 单轮耗时, 慢标列表)。"""
+        found = []
+        _slow = []          # (单标耗时, symbol) —— 仅异常轮才打印
+        _t0 = time.time()
+        with ThreadPoolExecutor(max_workers=EDGE_SCAN_MAX_WORKERS) as exe:
+            futs = {}
+            for sym in syms:
+                futs[exe.submit(sst.detect_edge_signals, sym, period, slot,
+                               rules, symbol_rules)] = sym
+            for fut in as_completed(futs):
+                _fs = time.time()
+                try:
+                    r = fut.result(timeout=25)
+                except Exception:
+                    continue
+                _slow.append((time.time() - _fs, futs[fut]))
+                if r and r.get("ok") and r.get("signals"):
+                    for s in r["signals"]:
+                        s["symbol"] = futs[fut]
+                        found.append(s)
+        return found, time.time() - _t0, _slow
+
+    def _commit(period, found, syms, _round, _slow, _lg):
+        """落库 + 诊断日志(与原实现逐字同口径)。"""
+        n = 0
+        if found:
+            n = sst.save_edge_signals(period, found)
+            _lg.info("EDGE round period=%s syms=%d dur=%.2fs new=%d saved=%d",
+                     period, len(syms), _round, len(found), n or 0)
+            for s in found:
+                _lg.info("EDGE sig %s %s %s trigger=%s close=%s",
+                         period, s.get("symbol"), s.get("name"),
+                         s.get("trigger_time"), s.get("close"))
+        else:
+            _lg.info("EDGE round period=%s syms=%d dur=%.2fs new=0",
+                     period, len(syms), _round)
+        # 单轮 > 20s 视为异常(10-22 修复后常态应 < 10s), 打印最慢 8 只定位 GIL/取数热点
+        if _round > 20.0:
+            _slow.sort(reverse=True)
+            _lg.info("EDGE SLOW period=%s top=%s",
+                     period, [(round(d, 2), s) for d, s in _slow[:8]])
+        if found and n:
+            print(f"[幻影信号] {period} 新增 {n} 条(未闭合; 前端按幻影标注)")
+
     _last_idle = 0.0
     while not stop_ev.is_set():
         # 🔴 [2026-10-22] 休盘门禁: 任何品种都不交易的时段(小节休/午休/15:00-21:00/
@@ -2458,9 +2989,10 @@ def edge_scan_loop(stop_ev, state=None):
             if stop_ev.wait(IDLE_POLL_SEC):
                 break
             continue
+        _tick0 = time.time()      # 固定节拍基准: 本轮起点, 不是本轮终点
         try:
             slot = fk._get_auto_slot()
-            syms = fk._auto_symbols()
+            syms = _edge_symbols(fk)
             if slot is not None and syms:
                 # 🔴 [2026-10-21 修复] 规则源必须与正式监控【同源】: 模板条件并集
                 #   (DEFAULT_RULES + 全部模板已勾选规则, 见 fk._monitor_rules 口径)。
@@ -2473,48 +3005,31 @@ def edge_scan_loop(stop_ev, state=None):
                 _lg = _ct.get_logger()
                 rules = fk._monitor_rules() or list(DEFAULT_RULES or [])
                 symbol_rules = fk._monitor_rules_by_symbol(syms)
-                for period in EDGE_INTRADAY_PERIODS:
-                    found = []
-                    _slow = []          # (单标耗时, symbol) —— 仅异常轮才打印
-                    _t0 = time.time()
-                    with ThreadPoolExecutor(max_workers=EDGE_SCAN_MAX_WORKERS) as exe:
-                        futs = {}
-                        for sym in syms:
-                            futs[exe.submit(sst.detect_edge_signals, sym, period, slot,
-                                           rules, symbol_rules)] = sym
+                if EDGE_PARALLEL_PERIODS and len(EDGE_INTRADAY_PERIODS) > 1:
+                    with ThreadPoolExecutor(max_workers=len(EDGE_INTRADAY_PERIODS)) as outer:
+                        futs = {outer.submit(_scan_period, p, slot, syms,
+                                            rules, symbol_rules): p
+                                for p in EDGE_INTRADAY_PERIODS}
                         for fut in as_completed(futs):
-                            _fs = time.time()
+                            p = futs[fut]
                             try:
-                                r = fut.result(timeout=25)
-                            except Exception:
+                                found, _round, _slow = fut.result(timeout=40)
+                            except Exception as e:
+                                print(f"[幻影信号] {p} 扫描异常: {e}")
                                 continue
-                            _slow.append((time.time() - _fs, futs[fut]))
-                            if r and r.get("ok") and r.get("signals"):
-                                for s in r["signals"]:
-                                    s["symbol"] = futs[fut]
-                                    found.append(s)
-                    _round = time.time() - _t0
-                    if found:
-                        n = sst.save_edge_signals(period, found)
-                        _lg.info("EDGE round period=%s syms=%d dur=%.2fs new=%d saved=%d",
-                                 period, len(syms), _round, len(found), n or 0)
-                        for s in found:
-                            _lg.info("EDGE sig %s %s %s trigger=%s close=%s",
-                                     period, s.get("symbol"), s.get("name"),
-                                     s.get("trigger_time"), s.get("close"))
-                    else:
-                        _lg.info("EDGE round period=%s syms=%d dur=%.2fs new=0",
-                                 period, len(syms), _round)
-                    # 单轮 > 20s 视为异常(10-22 修复后常态应 < 10s), 打印最慢 8 只定位 GIL/取数热点
-                    if _round > 20.0:
-                        _slow.sort(reverse=True)
-                        _lg.info("EDGE SLOW period=%s top=%s",
-                                 period, [(round(d, 2), s) for d, s in _slow[:8]])
-                    if found and n:
-                        print(f"[幻影信号] {period} 新增 {n} 条(未闭合; 前端按幻影标注)")
+                            _commit(p, found, syms, _round, _slow, _lg)
+                else:
+                    # 回滚路径: 串行(固定节拍仍生效)
+                    for p in EDGE_INTRADAY_PERIODS:
+                        found, _round, _slow = _scan_period(p, slot, syms,
+                                                           rules, symbol_rules)
+                        _commit(p, found, syms, _round, _slow, _lg)
         except Exception as e:
             print(f"[幻影信号] 扫描异常: {e}")
-        if stop_ev.wait(EDGE_SCAN_INTERVAL):
+        # 固定节拍: 补到「本轮起点 + INTERVAL」, 而不是跑完再空等 INTERVAL。
+        _wait = max(EDGE_TICK_MIN_YIELD,
+                    EDGE_SCAN_INTERVAL - (time.time() - _tick0))
+        if stop_ev.wait(_wait):
             break
     print("[幻影信号] 扫描线程退出")
 
@@ -2524,13 +3039,13 @@ def day_edge_scan_loop(stop_ev, state=None):
 
     拆分原因: 日线一天才一根 bar, 盘中交叉态变化极慢, 不必每 5s 随 5m/15m 全量重算
     (实测单轮 +23s, 会把 5m/15m 幻影刷新从 ~20s 拖到 ~44s, 退化用户最在意的幻影即时性)。
-    本线程每 DAY_EDGE_INTERVAL(60s) 扫一次 day, 与 5m/15m 主循环解耦, 互不阻塞。
+    本线程每 DAY_EDGE_INTERVAL(2026-11-12 起 300s / 5min) 扫一次 day, 与 5m/15m 主循环解耦。
 
     与 edge_scan_loop 的差异:
       * 无休盘门禁 —— 日线 bar 收盘后仍存续(显示当天日线交叉态, 与实时 tab 的 day 正式信号
         按 bar_time 前端去重, 不重复);
       * 只扫 day 一个周期;
-      * 间隔 60s。
+      * 间隔 300s(5min, 2026-11-12 用户批准由 60s 调大, 视效果可再拉大)。
     信号落同一张 t_scan_edge_signal(period='day'), 前端 fkMergeEdge 按 period 自动分列。
     """
     from services import futures_kline as fk
@@ -2544,27 +3059,34 @@ def day_edge_scan_loop(stop_ev, state=None):
     while not stop_ev.is_set():
         try:
             slot = fk._get_auto_slot()
-            syms = fk._auto_symbols()
+            syms = _edge_symbols(fk)
             if slot is not None and syms:
                 period = "day"
                 rules = fk._monitor_rules() or list(DEFAULT_RULES or [])
                 symbol_rules = fk._monitor_rules_by_symbol(syms)
                 found = []
                 _t0 = time.time()
-                with ThreadPoolExecutor(max_workers=EDGE_SCAN_MAX_WORKERS) as exe:
-                    futs = {}
-                    for sym in syms:
-                        futs[exe.submit(sst.detect_edge_signals, sym, period, slot,
-                                       rules, symbol_rules)] = sym
-                    for fut in as_completed(futs):
-                        try:
-                            r = fut.result(timeout=25)
-                        except Exception:
-                            continue
-                        if r and r.get("ok") and r.get("signals"):
-                            for s in r["signals"]:
-                                s["symbol"] = futs[fut]
-                                found.append(s)
+                # [2026-11-13] 低并发 + 分批让出 GIL(见 DAY_EDGE_MAX_WORKERS 注释)。
+                # DAY_EDGE_BATCH<=0 时整批一次提交, 等价于旧行为。
+                _batch = DAY_EDGE_BATCH if DAY_EDGE_BATCH > 0 else len(syms)
+                _workers = max(1, min(DAY_EDGE_MAX_WORKERS, EDGE_SCAN_MAX_WORKERS))
+                with ThreadPoolExecutor(max_workers=_workers) as exe:
+                    for _i in range(0, len(syms), _batch):
+                        futs = {}
+                        for sym in syms[_i:_i + _batch]:
+                            futs[exe.submit(sst.detect_edge_signals, sym, period, slot,
+                                           rules, symbol_rules)] = sym
+                        for fut in as_completed(futs):
+                            try:
+                                r = fut.result(timeout=25)
+                            except Exception:
+                                continue
+                            if r and r.get("ok") and r.get("signals"):
+                                for s in r["signals"]:
+                                    s["symbol"] = futs[fut]
+                                    found.append(s)
+                        if stop_ev.wait(DAY_EDGE_BATCH_YIELD):
+                            break
                 _round = time.time() - _t0
                 if found:
                     n = sst.save_edge_signals(period, found)

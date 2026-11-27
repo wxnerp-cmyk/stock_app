@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 import numpy as np
-from flask import request, jsonify, send_from_directory
+from flask import request, jsonify, send_from_directory, make_response
 from services import futures_db
 from services import option_rate  # 2026-11-02: 监控合约列 IVP(隐波百分位), 读其 _RATE_CACHE 实时 IV
 from services import short_term_quant  # 复用期货品种列表
@@ -1632,16 +1632,23 @@ _FK_STYLE = '''
 #fkScanFloat .fk-scan-half:last-child{border-right:none}
 #fkScanFloat .fk-scan-half .fk-scan-section-title{flex-shrink:0}
 #fkScanFloat .fk-scan-half .fk-scan-result{flex:1;overflow:auto}
-.fk-scan-head{display:flex;justify-content:space-between;align-items:center;padding:10px 18px;background:#0d1524;border-bottom:1px solid var(--border)}
-.fk-scan-head h4{margin:0;font-size:15px;color:var(--text);display:flex;align-items:center;gap:8px}
-.fk-scan-head .fk-scan-head-right{display:flex;align-items:center;gap:12px}
+.fk-scan-head{display:flex;justify-content:space-between;align-items:center;gap:8px 12px;flex-wrap:wrap;padding:10px 18px;background:#0d1524;border-bottom:1px solid var(--border)}
+.fk-scan-head h4{margin:0;font-size:15px;color:var(--text);display:flex;align-items:center;gap:8px;white-space:nowrap;flex-shrink:0}
+.fk-scan-head .fk-scan-head-right{display:flex;align-items:center;gap:12px;flex-shrink:0}
 .fk-scan-head .fk-scan-close{padding:5px 14px;background:#13202f;border:1px solid #2a3a4d;color:var(--text);border-radius:5px;font-size:12px;cursor:pointer;white-space:nowrap}
 .fk-scan-head .fk-scan-close:hover{background:#1a2a3b;border-color:var(--accent);color:var(--accent)}
 .fk-scan-head .fk-scan-count{font-size:12px;color:var(--muted)}
 .fk-scan-head .fk-scan-count b{color:var(--text);font-weight:600;margin:0 4px}
-.fk-scan-mode{display:inline-flex;gap:0;border:1px solid #2a3a4d;border-radius:6px;overflow:hidden}
-.fk-scan-mode .fk-mode-btn{padding:4px 14px;font-size:12px;background:#0d1524;color:var(--muted);border:none;cursor:pointer;font-weight:600}
+/* [2026-11-16] 头部窄屏防挤压: 模式按钮/开关强制不换行不收缩, 提示文字省略号; 放不下时整块换行而非把中文压成竖排 */
+.fk-scan-mode{display:inline-flex;gap:0;border:1px solid #2a3a4d;border-radius:6px;overflow:hidden;flex-shrink:0;white-space:nowrap}
+.fk-scan-mode .fk-mode-btn{padding:5px 14px;font-size:12px;line-height:1.5;background:#0d1524;color:var(--muted);border:none;cursor:pointer;font-weight:600;white-space:nowrap;flex-shrink:0}
 .fk-scan-mode .fk-mode-btn.active{background:var(--accent);color:#05101c}
+/* [2026-11-16] 标注优先排序开关: 未选=灰星弱显, 选中=红星+高亮底 */
+.fk-marksort-toggle{display:inline-flex;align-items:center;gap:4px;margin-left:10px;padding:5px 10px;font-size:12px;font-weight:600;color:var(--muted);border:1px solid #2a3a4d;border-radius:6px;cursor:pointer;white-space:nowrap;user-select:none;background:#0d1524;flex-shrink:0}
+.fk-marksort-toggle .star{color:#44506b}
+.fk-marksort-toggle.on{color:var(--up);border-color:var(--up);background:rgba(239,68,68,.1)}
+.fk-marksort-toggle.on .star{color:var(--up);text-shadow:0 0 7px rgba(239,68,68,.55)}
+.fk-marksort-toggle input{accent-color:var(--up);cursor:pointer;margin:0}
 /* [2026-10-15] 工具栏周期多选(下拉折叠): 勾选即过滤下方信号表(只影响显示, 后台仍全量抓取) */
 .fk-toolbar-periods{position:relative;display:inline-block;margin:0 8px;vertical-align:middle}
 .fk-toolbar-periods .fk-tp-trigger{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;background:#0d1524;border:1px solid #2a3a4d;border-radius:6px;color:var(--text);cursor:pointer;font-size:12px;line-height:1.6;white-space:nowrap}
@@ -1748,6 +1755,9 @@ _FK_STYLE = '''
 .fk-scan-table .col-signals .fk-scan-tag.edge.short{background:rgba(249,115,22,.14);color:#f97316;border:1px dashed rgba(249,115,22,.75)}
 .fk-scan-table .col-signals .fk-scan-tag.edge-unconfirmed{background:rgba(148,163,184,.12);color:#94a3b8;border:1px dashed rgba(148,163,184,.6);font-weight:600}
 .fk-scan-table .col-signals .fk-scan-tag.edge-unconfirmed.short{background:rgba(148,163,184,.12);color:#94a3b8;border:1px dashed rgba(148,163,184,.6)}
+/* [2026-11-18] KDJ 幻影叉: 琥珀/橙色虚线框 + 标签前"幻"字, 与正常KDJ叉(实线红绿)及 MACD 幻影(紫色虚线)一眼可分 */
+.fk-scan-table .col-signals .fk-scan-tag.kdj-phantom{background:rgba(245,158,11,.14);color:#f59e0b;border:1px dashed rgba(245,158,11,.8);font-weight:700}
+.fk-scan-table .col-signals .fk-scan-tag.kdj-phantom.short{background:rgba(249,115,22,.14);color:#fb923c;border:1px dashed rgba(249,115,22,.8)}
 .fk-scan-table tr.fk-edge-row{background:rgba(168,85,247,.07)}
 .fk-scan-table tr.fk-edge-row td{opacity:.92}
 /* [2026-10-16] MA60/MA20 标签(涨跌幅旁): 均线高于现价=绿↓, 低于现价=红↑(对齐参考端口径) */
@@ -1759,6 +1769,10 @@ _FK_STYLE = '''
 .fk-ma-tag.ma-g{color:#19c37d}
 .fk-ma-tag.ma-r{color:#ff4d4f}
 .fk-ma-tag.ma-f{color:var(--muted)}
+/* [2026-11-19 用户需求] BOLL 三轨出现"上下下"(上↑中↓下↓)或"上上下"(上↑中↑下↓)时,
+   三个箭头突出显示(布林张口/多头排列形态)。11-20 终版: 用户裁定同字号看不出来, 放大 50%
+   (11px→16.5px) + text-stroke 1px 描边加粗, 命中组一眼可辨。line-height:1 防止撑高表格行。 */
+.fk-ma-tag.fk-boll-hot{font-weight:900;font-size:16.5px;-webkit-text-stroke:1px currentColor;line-height:1}
 .fk-scan-table .col-desc{color:var(--muted);font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fk-scan-periods{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .fk-scan-periods .fk-scan-pchk{display:inline-flex;align-items:center;gap:3px;padding:3px 8px;background:#13202f;border:1px solid #2a3a4d;border-radius:5px;font-size:12px;color:var(--text);cursor:pointer;user-select:none}
@@ -1785,6 +1799,13 @@ _FK_STYLE = '''
 .fk-notify-pill .fk-nb-count{font-weight:700;color:var(--accent)}
 .fk-notify-pill .fk-nb-txt{flex:1}
 .fk-notify-pill .fk-nb-arrow{color:var(--muted);font-size:10px}
+/* [2026-11-16] 通知徽标手动关闭: pill 内 × 按钮, 关闭后左上角留极小铃铛恢复入口 */
+.fk-notify-pill .fk-nb-close{margin-left:2px;padding:1px 6px;font-size:14px;line-height:1;color:var(--muted);border:1px solid transparent;border-radius:4px;cursor:pointer;user-select:none;flex-shrink:0}
+.fk-notify-pill .fk-nb-close:hover{color:var(--text);background:rgba(255,255,255,.08);border-color:var(--border)}
+.fk-notify-restore{display:flex;align-items:center;gap:5px;width:max-content;padding:5px 9px;background:rgba(11,19,33,.92);border:1px solid var(--border);border-radius:20px;box-shadow:0 4px 14px rgba(0,0,0,.4);font-size:12px;color:var(--muted);cursor:pointer;user-select:none;opacity:.8}
+.fk-notify-restore:hover{opacity:1;border-color:var(--accent);color:var(--text)}
+.fk-notify-restore .fk-nr-bell{font-size:13px;line-height:1}
+.fk-notify-restore .fk-nr-n{font-weight:700;color:var(--accent)}
 .fk-notify-list{max-height:46vh;max-width:300px;overflow-y:auto;background:rgba(11,19,33,.98);border:1px solid var(--border);border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.45);padding:6px}
 .fk-notify-group-title{padding:6px 8px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--border);display:flex;justify-content:space-between}
 .fk-notify-item{padding:8px 10px;border-radius:6px;margin-bottom:6px;background:#0b1220;border:1px solid var(--border);border-left:3px solid var(--accent);cursor:pointer;font-size:12px}
@@ -1817,6 +1838,36 @@ _FK_STYLE = '''
 .fk-scan-sched .fk-sched-days label{display:flex;align-items:center;gap:2px;background:#0f1830;border:1px solid var(--border);border-radius:4px;padding:2px 5px;cursor:pointer}
 .fk-scan-sched .fk-sched-btns{display:flex;gap:8px;margin-top:4px}
 .fk-scan-sched .fk-sched-btns button{flex:1}
+/* [2026-11-16] 短线量化多空标注星号: 看多金叉=红★, 看空死叉=绿★ */
+.fk-view-mark{font-size:15px;line-height:1;margin-right:3px;vertical-align:middle;cursor:help}
+.fk-view-mark.bull{color:var(--up);text-shadow:0 0 6px rgba(255,77,79,.55)}
+.fk-view-mark.bear{color:var(--down);text-shadow:0 0 6px rgba(25,195,125,.55)}
+/* [2026-11-16] 标注同向信号整行浅色背景: 看多金叉=浅红, 看空死叉=浅绿(深色主题低透明度, td 兜底) */
+tr.fk-vm-row-bull>td,tr.fk-vm-row-bull{background:rgba(239,68,68,.13)!important}
+tr.fk-vm-row-bear>td,tr.fk-vm-row-bear{background:rgba(25,195,125,.12)!important}
+tr.fk-vm-row-bull>td:hover,tr.fk-vm-row-bear>td:hover{filter:brightness(1.22)}
+/* [2026-11-24] 标注矛盾标黄: 短线量化标注看空却出多头信号 / 标注看多却出空头信号 -> 整行浅黄底 */
+tr.fk-vm-conflict>td,tr.fk-vm-conflict{background:rgba(245,197,24,.20)!important}
+tr.fk-vm-conflict>td:hover{filter:brightness(1.18)}
+.fk-vm-warn{color:#f5c518;font-size:13px;line-height:1;margin-right:3px;vertical-align:middle;cursor:help;text-shadow:0 0 6px rgba(245,197,24,.5)}
+/* [2026-11-20] 列显示设置: 表头末尾齿轮按钮 + 勾选面板; 按 body.hide-col-<key> 隐藏对应列 */
+.fk-colset-btn{cursor:pointer;user-select:none;color:var(--muted);font-size:13px;padding:0 4px;border-radius:4px}
+.fk-colset-btn:hover{color:var(--accent);background:rgba(64,158,255,.1)}
+.fk-colvis-panel{display:none;position:fixed;z-index:130;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;box-shadow:0 8px 28px rgba(0,0,0,.45);min-width:210px}
+.fk-colvis-panel .fk-cv-title{font-size:13px;font-weight:700;color:var(--accent);margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}
+.fk-colvis-panel .fk-cv-x{cursor:pointer;color:var(--muted);font-size:17px;line-height:1;padding:0 3px}
+.fk-colvis-panel .fk-cv-x:hover{color:var(--text)}
+.fk-colvis-panel label{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text);padding:4px 2px;cursor:pointer}
+.fk-colvis-panel label:hover{color:var(--accent)}
+.fk-colvis-panel input[type=checkbox]{cursor:pointer;accent-color:var(--accent)}
+.fk-colvis-panel .fk-cv-tip{font-size:11px;color:var(--muted);margin-top:8px;border-top:1px solid var(--border);padding-top:7px}
+.fk-scan-table .col-colset{width:26px;text-align:center}
+/* 隐藏列规则: 仅作用于实时监控主表(.fk-rt-table), 不影响历史区间表; body 带 class 即生效, 表格重建自动应用 */
+body.fk-hide-num .fk-rt-table .col-num,body.fk-hide-period .fk-rt-table .col-period,
+body.fk-hide-sym .fk-rt-table .col-sym,body.fk-hide-time .fk-rt-table .col-time,
+body.fk-hide-price .fk-rt-table .col-price,body.fk-hide-ma .fk-rt-table .col-ma,
+body.fk-hide-dma .fk-rt-table .col-dma,body.fk-hide-boll .fk-rt-table .col-boll,
+body.fk-hide-signals .fk-rt-table .col-signals{display:none!important}
 </style>
 '''
 
@@ -2172,7 +2223,9 @@ def _build_detail_html(symbol, period=None, mark_ts=""):
 
 def _fk_scan_panel_html():
     """返回全市场监控悬浮面板 HTML（列表页与详情页共用）。"""
-    _porder = ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]
+    # [2026-11-26 用户裁定] 去掉 1分钟: 后台 AUTO_MONITOR_PERIODS 早已不含 1m,
+    #   界面再留勾选项只会让人以为监控 1m; 两处(悬浮面板/模板设置页)同步移除。
+    _porder = ["5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]
     _pchecks = ""
     for _pk in _porder:
         _pc = PERIODS.get(_pk)
@@ -2186,8 +2239,14 @@ def _fk_scan_panel_html():
             'title="点击展开本时段全部信号通知，再点某条跳转到对应K线">'
             '<span class="fk-nb-txt"><b class="fk-nb-count" id="fkNotifyCount">0</b> 条信号通知</span>'
             '<span class="fk-nb-arrow" id="fkNotifyArrow">&#9662;</span>'
+            '<span class="fk-nb-close" id="fkNotifyCloseBtn" title="关闭通知徽标（本次会话不再显示）" onclick="fkNotifyDismiss(event)">&#10005;</span>'
             '</div>'
             '<div class="fk-notify-list" id="fkNotifyList" style="display:none"></div>'
+            '</div>'
+            # [2026-11-16] 关闭后的极小恢复入口: 左上角一颗小铃铛, 显示累积条数, 点击恢复徽标
+            '<div class="fk-notify-restore" id="fkNotifyRestore" style="display:none" '
+            'title="通知徽标已关闭，点击重新显示" onclick="fkNotifyRestore()">'
+            '<span class="fk-nr-bell">&#128276;</span><span>通知 <b class="fk-nr-n" id="fkNotifyRestoreN">0</b></span>'
             '</div></div>')
     html += '<div id="fkScanFloat">'
     html += '<button class="fk-scan-toggle" onclick="fkToggleScanPanel()">监控</button>'
@@ -2196,9 +2255,19 @@ def _fk_scan_panel_html():
     html += '<div class="fk-scan-head">'
     html += '<h4>全市场监控 <span class="fk-scan-count">共<b id="fkTotalCount">0</b>条 · 多<b id="fkHeadLong">0</b> · 空<b id="fkHeadShort">0</b></span></h4>'
     html += '<div class="fk-scan-mode">'
+    # [2026-11-26 用户裁定] 去掉「历史」模式按钮: 点击后列出的仍是当日落库信号,
+    #   与「实时」看到的内容重复且无独立价值。仅移除入口, 后端历史回溯接口保留不删。
     html += '<button class="fk-mode-btn active" id="fkModeRealtime" data-mode="realtime" onclick="fkSetScanMode(\'realtime\')">实时</button>'
-    html += '<button class="fk-mode-btn" id="fkModeHistory" data-mode="history" onclick="fkSetScanMode(\'history\')">历史回溯</button>'
-    html += '<span class="fk-cross-hint">在页面输入任意字符/代码即可搜索金叉·死叉</span>'
+    # [2026-11-16] 标注优先排序开关: 勾选后, 多头面板里标了看多的信号/空头面板里标了看空的信号排最前。
+    #   纯前端排序(数据在 FK_SCAN.agg 内存里, fkFlattenByTime 本就在每次渲染重排), 零新增查询。
+    html += ('<label class="fk-marksort-toggle" id="fkMarkSortLbl" title="开启后：多头面板里你在短线量化标注「看多」的信号、空头面板里标注「看空」的信号，排到最前面（纯本地排序，不增加查询）">'
+             '<input type="checkbox" id="fkMarkSortCb" onchange="fkToggleMarkSort()"> <span class="star">★</span>标注优先</label>')
+    # [2026-11-18 用户需求] 「不看幻影」开关: 勾选后过滤两类幻影 —— MACD 幻影行(紫色"幻影金叉/死叉",
+    #   item.edge)与 KDJ 幻影叉(琥珀"幻"字标签, sg.phantom)。只影响【显示】(实时面板/历史视图/
+    #   叉型查询弹窗), 不动后台监控/落库/报警链路(幻影照常采集, 随时取消勾选找回)。localStorage 持久化。
+    html += ('<label class="fk-marksort-toggle" id="fkHidePhantomLbl" title="勾选后隐藏两类幻影信号：MACD幻影(紫色虚线标签)与KDJ幻影叉(琥珀「幻」字标签, 逆势/粘合交叉)。只影响显示, 不影响后台监控与落库; 取消勾选即恢复。">'
+             '<input type="checkbox" id="fkHidePhantomCb" onchange="fkToggleHidePhantom()"> <span style="color:#f59e0b">✕</span>不看幻影</label>')
+    # [2026-11-16 用户裁定] 去掉搜索提示文案: 由用户口述说明, 页面不再显示这行提示。
     html += '</div>'
     # [2026-10-15 用户需求] 工具栏周期多选(下拉折叠): 勾选哪些周期, 下方表格就只显示哪些周期的数据。
     # 与折叠面板里的 fkScanPeriods 同一套状态(两处控件双向同步), 复用 fkOnPeriodToggle/fkRenderAgg,
@@ -2268,19 +2337,20 @@ def _fk_scan_panel_html():
     html += '<div class="fk-scan-result" id="fkShortResult"><div class="fk-scan-empty">暂无空头信号</div></div>'
     html += '</div>'
     html += '</div></div></div>'
-    # [2026-11-03 用户需求] 叉型查询弹窗: 当前金叉/死叉状态品种(名称/编码/触发时间/现价/涨跌幅)。
-    # 数据= t_scan_signal_history 收盘定型信号(api/macd_state), 点击行 fkOpenSym 跳对应 K 线。
+    # [2026-11-03 用户需求] 叉型查询弹窗: 当前金叉/死叉信号(名称/编码/触发时间/现价/涨跌幅)。
+    # [2026-11-10 用户裁定] 数据改为【页面本地】FK_SCAN.agg(当天/本盘已加载信号), 纯前端
+    #   过滤、零 HTTP —— 旧实现首次打开要打 api/macd_state 查全历史, GIL 风暴下 9~15s 才出内容。
+    #   口径随之变为「本交易日页面已显示的金叉/死叉信号」, 不再包含跨日延续的历史状态。
     # [2026-11-04 用户需求] 默认置空=全部周期(不限定周期, 任意周期处于金叉/死叉都能搜到); 选择后才按周期过滤。
     _cross_popts = '<option value="" selected>全部周期</option>'
-    for _pk in ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]:
+    for _pk in ["5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]:
         _lb = (PERIODS.get(_pk) or {}).get("label", _pk)
         _cross_popts += f'<option value="{_pk}">{_lb}({_pk})</option>'
     html += (
         '<style>'
-        '#fkCrossModal{position:fixed;right:16px;bottom:64px;z-index:9998;display:none;width:min(520px,92vw)}'
+        '#fkCrossModal{position:fixed;right:16px;bottom:64px;z-index:9998;display:none;width:min(640px,94vw)}'
         '#fkCrossModal.on{display:block}'
         '.fk-cross-dlg{width:100%;max-height:72vh;background:var(--bg);border:1px solid var(--border);border-radius:10px;display:flex;flex-direction:column;box-shadow:0 12px 48px rgba(0,0,0,.55);overflow:hidden}'
-        '.fk-cross-hint{color:var(--muted);font-size:11px;margin-left:6px;white-space:nowrap}'
         '.fk-cross-kw{color:var(--accent);font-size:12px;margin-left:6px}'
         '.fk-cross-kw.empty{color:var(--muted)}'
         '.fk-cross-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;background:var(--surface);border-bottom:1px solid var(--border);font-size:13px;flex-wrap:wrap}'
@@ -2307,7 +2377,7 @@ def _fk_scan_panel_html():
         '<div class="fk-cross-bar">'
         '<span class="t">金叉/死叉</span>'
         '<input id="fkCrossSearch" class="fk-cross-search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="fkCrossOnInput()">'
-        f'<select id="fkCrossPeriod" onchange="fkCrossLoad()" title="周期(收盘定型口径)">{_cross_popts}</select>'
+        f'<select id="fkCrossPeriod" onchange="fkCrossOnPeriod()" title="周期(仅筛本交易日页面信号)">{_cross_popts}</select>'
         '<button id="fkCrossTabAll" class="on" onclick="fkCrossSetState(\'all\')">全部</button>'
         '<button id="fkCrossTabGolden" onclick="fkCrossSetState(\'golden\')">金叉中</button>'
         '<button id="fkCrossTabDeath" onclick="fkCrossSetState(\'death\')">死叉中</button>'
@@ -2315,7 +2385,7 @@ def _fk_scan_panel_html():
         '<span class="fk-cross-kw empty" id="fkCrossKw">输入以模糊查询…</span>'
         '<span class="x" onclick="fkCrossClose()">&times;</span>'
         '</div>'
-        '<div class="fk-cross-body" id="fkCrossBody"><div class="fk-cross-empty">加载中…</div></div>'
+        '<div class="fk-cross-body" id="fkCrossBody"><div class="fk-cross-empty">输入任意字符即可在本页信号中即时筛选…</div></div>'
         '</div></div>'
     )
     return html
@@ -2915,10 +2985,140 @@ fkLoad(FK_PERIOD);
 
 
 def _fk_scan_script():
+    # [2026-11-16] 注入当前账号在短线量化页标注的多空 map(SHFE.cu -> ['long','short'], 可双向并存),
+    # 供监控信号行/叉型弹窗按品种+方向显示星号。localStorage 仅做同源即时同步。
+    try:
+        _vm_owner = _current_owner() or "local"
+        _vm_marks = short_term_quant._load_viewmarks(_vm_owner)
+    except Exception:
+        _vm_marks = {}
+    # 🔴 双重 json.dumps: 内层产出 JSON 文本, 外层把它转成合法 JS 字符串字面量(带引号+转义)。
+    #   直接拼单层 JSON 会得到 `JSON.parse({})`(对象字面量, 运行时抛 SyntaxError), 导致整个
+    #   监控 <script> 块停止执行 -> 监控页无数据。node --check 只查语法, 查不出此类运行期错误。
+    _vm_json = json.dumps(json.dumps(_vm_marks, ensure_ascii=False), ensure_ascii=False)
     return r'''
 <script>
+// [2026-11-16] 短线量化多空标注 map(权威值由服务端注入): {SHFE.cu:['long','short']} 可两方向并存
+var FK_VIEW_MARKS=JSON.parse(''' + _vm_json + r''');
+var FK_VIEW_MARK_KEY='sq_viewmark_map';
+(function(){
+  // localStorage 即时同步: 同源另一标签(短线量化)刚标注时, 以带时间戳的新值为准覆盖。
+  try{
+    var ls=localStorage.getItem(FK_VIEW_MARK_KEY);
+    if(ls){ var m=JSON.parse(ls||'{}')||{}; var keys=Object.keys(m);
+      if(keys.length) FK_VIEW_MARKS=m; }
+  }catch(e){}
+  // 监听同源 storage 事件: 短线量化标注后无需刷新, 监控页即时更新并重绘信号。
+  window.addEventListener('storage', function(e){
+    if(e.key!==FK_VIEW_MARK_KEY || !e.newValue) return;
+    try{ FK_VIEW_MARKS=JSON.parse(e.newValue)||{}; }catch(err){ return; }
+    if(typeof fkRenderAgg==='function') fkRenderAgg();
+  });
+})();
+// [2026-11-16] 标注方向判定(单一真源): 返回 'bull'(看多+金叉) / 'bear'(看空+死叉) / ''。
+//   prod_key 用 fkSubPrefix(主连/合约 -> SHFE.cu); 标注为方向数组, 可两方向并存。兼容旧单值格式。
+function fkViewMarkSide(sym, sigState){
+  var pk=fkSubPrefix(sym); if(!pk) return '';
+  var mv=FK_VIEW_MARKS[pk]; if(!mv) return '';
+  var arr=Object.prototype.toString.call(mv)==='[object Array]'?mv:[mv];
+  if(sigState==='golden' && arr.indexOf('long')>=0) return 'bull';
+  if(sigState==='death'  && arr.indexOf('short')>=0) return 'bear';
+  return '';
+}
+// 整行浅色背景 class: bull=浅红 / bear=浅绿 / 空=无
+function fkViewMarkRowCls(sym, sigState){
+  var s=fkViewMarkSide(sym, sigState);
+  return s?('fk-vm-row-'+s):'';
+}
+// [2026-11-24] 标注矛盾标黄判定(与 fkViewMarkSide 互补):
+//   标注看空(short)却出多头(golden)信号 / 标注看多(long)却出空头(death)信号 -> true。
+//   ⚠ 双向标注(long+short 并存) -> 多头空头都不标黄(返回 false)。
+function fkViewMarkConflict(sym, sigState){
+  var pk=fkSubPrefix(sym); if(!pk) return false;
+  var mv=FK_VIEW_MARKS[pk]; if(!mv) return false;
+  var arr=Object.prototype.toString.call(mv)==='[object Array]'?mv:[mv];
+  var hasLong=arr.indexOf('long')>=0, hasShort=arr.indexOf('short')>=0;
+  if(hasLong && hasShort) return false;              // 双向标注 -> 不标黄
+  if(sigState==='golden' && hasShort && !hasLong) return true;   // 看空遇多头
+  if(sigState==='death'  && hasLong  && !hasShort) return true;  // 看多遇空头
+  return false;
+}
+// [2026-11-24] 该品种是否有任意标注(long/short 任一, 含双向): 供「标注优先」排序用。
+//   与 fkViewMarkSide(仅同向★)/fkViewMarkConflict(仅矛盾)不同 —— 排序只看"标了没有",
+//   这样看空遇多头(矛盾行)也能置顶, 满足"标注了的都要往前排"。
+function fkViewMarkAny(sym){
+  var pk=fkSubPrefix(sym); if(!pk) return false;
+  var mv=FK_VIEW_MARKS[pk]; if(!mv) return false;
+  var arr=Object.prototype.toString.call(mv)==='[object Array]'?mv:[mv];
+  return arr.indexOf('long')>=0 || arr.indexOf('short')>=0;
+}
+function fkViewMarkWarnHtml(sym, sigState){
+  if(!fkViewMarkConflict(sym, sigState)) return '';
+  var mv=FK_VIEW_MARKS[fkSubPrefix(sym)];
+  var arr=Object.prototype.toString.call(mv)==='[object Array]'?mv:[mv];
+  var mked=(arr.indexOf('long')>=0)?'看多':'看空';
+  var sig=(sigState==='golden')?'多头(金叉)':'空头(死叉)';
+  var tip='标注矛盾：你在短线量化标注了「'+mked+'」，此处却出现'+sig+'信号';
+  return '<span class="fk-vm-warn" title="'+tip+'">⚠</span>';
+}
+// 品种标注星号: 看多金叉=红★, 看空死叉=绿★(方向不一致不显示)
+function fkViewMarkHtml(sym, sigState){
+  var s=fkViewMarkSide(sym, sigState); if(!s) return '';
+  var up=(s==='bull');
+  var tip='你在短线量化标注了「'+(up?'看多':'看空')+'」, 本品种出现'+(up?'金叉':'死叉')+'信号';
+  return '<span class="fk-view-mark '+s+'" title="'+tip+'">★</span>';
+}
 // ===== 全市场监控悬浮面板 =====
-var FK_SCAN={running:false,timer:null,timerToday:null,interval:15000,mode:'realtime',rules:[],lastAlerts:{},agg:{long:[],short:[],scanned:0,total:0},lastResult:null,audioCtx:null,scanning:false,alerts:[],notifyOpen:false,notifyCap:200,auto:null,alertArmed:false,selectedTemplateIds:[],defaultRules:[],optionalRules:[],userTemplates:[],curTemplateId:null,_tplToastLast:{}};
+var FK_SCAN={running:false,timer:null,timerToday:null,interval:15000,mode:'realtime',rules:[],lastAlerts:{},agg:{long:[],short:[],scanned:0,total:0},lastResult:null,audioCtx:null,scanning:false,alerts:[],notifyOpen:false,notifyCap:200,auto:null,alertArmed:false,selectedTemplateIds:[],defaultRules:[],optionalRules:[],userTemplates:[],curTemplateId:null,_tplToastLast:{},markSort:false,hidePhantom:false,notifyDismissed:false};
+// [2026-11-16] 标注优先排序开关(纯本地, 会话内记忆): 多头面板看多★行/空头面板看空★行置顶。
+// [2026-11-18 用户需求] 「不看幻影」开关(纯本地, localStorage 跨会话记忆): 勾选后三类幻影全部
+//   不再显示 —— MACD 幻影行(item.edge)、KDJ 幻影叉(sg.phantom)。过滤点三处:
+//   fkRenderAgg(实时面板+计数) / fkFlattenByTime(实时表格+历史视图逐行) / fkCrossBuildRows(叉型弹窗)。
+//   后台监控/落库/报警链路不受影响(幻影照常采集, 取消勾选即全部找回)。
+function fkIsHidePhantom(){ return !!(typeof FK_SCAN!=='undefined' && FK_SCAN.hidePhantom); }
+function fkToggleHidePhantom(){
+  var cb=document.getElementById('fkHidePhantomCb');
+  FK_SCAN.hidePhantom = cb?!!cb.checked:!FK_SCAN.hidePhantom;
+  if(cb) cb.checked=FK_SCAN.hidePhantom;
+  try{ localStorage.setItem('fkHidePhantom',FK_SCAN.hidePhantom?'1':'0'); }catch(e){}
+  fkPaintHidePhantomChk();
+  if(typeof fkRenderAgg==='function') fkRenderAgg();   // 纯内存重过滤, 零新增请求
+  // 叉型查询弹窗开着时同步重建(行数据里含幻影, 需重过滤)
+  if(typeof FK_CROSS_OPEN!=='undefined' && FK_CROSS_OPEN &&
+     typeof fkCrossBuildRows==='function'){ fkCrossBuildRows(); fkCrossScheduleRender(0); }
+}
+function fkPaintHidePhantomChk(){
+  var lbl=document.getElementById('fkHidePhantomLbl'), cb=document.getElementById('fkHidePhantomCb');
+  if(cb) cb.checked=!!FK_SCAN.hidePhantom;
+  if(lbl) lbl.className='fk-marksort-toggle'+(FK_SCAN.hidePhantom?' on':'');
+}
+function fkItemHasVisibleSig(it){
+  // [2026-11-18] 「不看幻影」时的行级判定: MACD 幻影行(item.edge)整行算幻影;
+  //   正式信号行只要还有一条非 phantom 信号就保留(混合行只在其 fkFlattenByTime 层逐条滤掉 phantom)。
+  if(it.edge) return false;
+  var sg=it.signals||[];
+  for(var i=0;i<sg.length;i++){ if(!sg[i].phantom) return true; }
+  return sg.length===0;   // 无信号明细的行保守显示, 避免误隐藏
+}
+function fkToggleMarkSort(){
+  var cb=document.getElementById('fkMarkSortCb');
+  FK_SCAN.markSort = cb?!!cb.checked:!FK_SCAN.markSort;
+  if(cb) cb.checked=FK_SCAN.markSort;
+  try{ sessionStorage.setItem('fkMarkSort',FK_SCAN.markSort?'1':'0'); }catch(e){}
+  fkPaintMarkSortBtn();
+  if(typeof fkRenderAgg==='function') fkRenderAgg();   // 纯内存重排, 零新增请求
+}
+function fkPaintMarkSortBtn(){
+  var lbl=document.getElementById('fkMarkSortLbl'), cb=document.getElementById('fkMarkSortCb');
+  if(cb) cb.checked=!!FK_SCAN.markSort;
+  if(lbl) lbl.className='fk-marksort-toggle'+(FK_SCAN.markSort?' on':'');
+}
+(function(){
+  try{ FK_SCAN.markSort = sessionStorage.getItem('fkMarkSort')==='1'; }catch(e){}
+  try{ FK_SCAN.notifyDismissed = sessionStorage.getItem('fkNotifyDismissed')==='1'; }catch(e){}
+  try{ FK_SCAN.hidePhantom = localStorage.getItem('fkHidePhantom')==='1'; }catch(e){}   // [2026-11-18] 跨会话记忆
+  fkPaintHidePhantomChk();   // 页面加载后同步勾选框状态(控件渲染时未勾选)
+})();
 function fkToggleScanPanel(){
   var p=document.getElementById('fkScanFloat');
   var panel=document.getElementById('fkScanPanel');
@@ -2952,10 +3152,85 @@ function fkApiBase(){
   var i=p.indexOf('/futureskline/');
   return i>=0 ? p.substring(0,i)+'/futureskline/' : '/futureskline/';
 }
+/* ========== [2026-11-20] 实时主表列显示设置(按账号持久化, 即时生效) ========== */
+var FK_COLS=[{k:'num',t:'序号'},{k:'period',t:'周期'},{k:'sym',t:'合约'},{k:'time',t:'触发时间'},
+  {k:'price',t:'最新价/涨跌'},{k:'ma',t:'MA60/20'},{k:'dma',t:'日MA20/60'},
+  {k:'boll',t:'BOLL方向'},{k:'signals',t:'触发信号'}];
+var FK_COL_VISIBLE=[];   // 当前可见 key 列表
+function fkApplyColVis(){
+  // 用 body class 驱动 CSS, 表格重渲染后自动生效, 无需逐次处理。空数组=默认全显示
+  var allOn=FK_COL_VISIBLE.length===0;
+  FK_COLS.forEach(function(c){
+    var on=allOn||FK_COL_VISIBLE.indexOf(c.k)>=0;
+    if(on) document.body.classList.remove('fk-hide-'+c.k);
+    else document.body.classList.add('fk-hide-'+c.k);
+  });
+}
+function fkEnsureColvisPanel(){
+  if(document.getElementById('fkColvisPanel')) return;
+  var d=document.createElement('div'); d.id='fkColvisPanel'; d.className='fk-colvis-panel';
+  d.innerHTML='<div class="fk-cv-title"><span>列显示设置</span><span class="fk-cv-x" onclick="fkCloseColVis()">×</span></div>'
+    +'<div id="fkCvList"></div><div class="fk-cv-tip">勾选即时生效并自动保存（按账号）</div>';
+  document.body.appendChild(d);
+}
+function fkBuildColvisPanel(){
+  fkEnsureColvisPanel();
+  var box=document.getElementById('fkCvList');
+  box.innerHTML='';
+  FK_COLS.forEach(function(c){
+    var lab=document.createElement('label');
+    var on=(FK_COL_VISIBLE.length===0)||(FK_COL_VISIBLE.indexOf(c.k)>=0);
+    lab.innerHTML='<input type="checkbox" value="'+c.k+'"'+(on?' checked':'')+'>'+c.t;
+    var cb=lab.querySelector('input');
+    cb.addEventListener('change', function(){ fkToggleCol(c.k, cb.checked); });
+    box.appendChild(lab);
+  });
+}
+function fkToggleCol(k, on){
+  var set={};
+  var allOn=FK_COL_VISIBLE.length===0;
+  if(allOn){ FK_COLS.forEach(function(c){ set[c.k]=true; }); }
+  else { (FK_COL_VISIBLE||[]).forEach(function(x){ set[x]=true; }); }
+  if(on) set[k]=true; else delete set[k];
+  var next=FK_COLS.filter(function(c){ return set[c.k]; }).map(function(c){ return c.k; });
+  if(!next.length){ // 至少保留一列, 避免整表消失且与后端 [] = 默认全显 的语义不一致
+    set[k]=true; next=[k]; var cb=document.querySelector('#fkCvList input[value="'+k+'"]'); if(cb) cb.checked=true;
+  }
+  FK_COL_VISIBLE=next;
+  fkApplyColVis();
+  // 自动保存(异步, 失败不影响当前显示)
+  fetch(fkApiBase()+'api/cols/visible',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({cols:next})}).catch(function(){});
+}
+function fkOpenColVis(ev){
+  if(ev){ ev.stopPropagation(); }
+  fkBuildColvisPanel();
+  var btn=ev&&ev.currentTarget;
+  var panel=document.getElementById('fkColvisPanel');
+  panel.style.display='block';
+  if(btn){ var r=btn.getBoundingClientRect();
+    var left=Math.min(r.left, window.innerWidth-230); if(left<8) left=8;
+    var top=r.bottom+6; if(top+panel.offsetHeight>window.innerHeight-8) top=Math.max(8,r.top-panel.offsetHeight-6);
+    panel.style.left=left+'px'; panel.style.top=top+'px';
+  }else{ panel.style.left='40%'; panel.style.top='30%'; }
+}
+function fkCloseColVis(){ var p=document.getElementById('fkColvisPanel'); if(p) p.style.display='none'; }
+function fkLoadColVis(){
+  fetch(fkApiBase()+'api/cols/visible').then(function(r){return r.json();}).then(function(d){
+    if(d&&d.ok&&Array.isArray(d.cols)){ FK_COL_VISIBLE=d.cols; }
+    fkApplyColVis();
+  }).catch(function(){ fkApplyColVis(); });
+}
+fkLoadColVis();
+document.addEventListener('click', function(e){
+  var p=document.getElementById('fkColvisPanel');
+  if(p && p.style.display==='block' && !p.contains(e.target) && !(e.target.classList&&e.target.classList.contains('fk-colset-btn'))) p.style.display='none';
+});
 function fkInitScanPanel(){
   var sl=document.getElementById('fkScanSettingsLink');
   if(sl) sl.href=fkApiBase()+'scan-settings';
   fkInitDensity();
+  fkPaintMarkSortBtn();   // [2026-11-16] 恢复标注优先开关的视觉状态
   fetch(fkApiBase()+'api/scan/templates').then(function(r){return r.json();}).then(function(d){
     if(!d.ok)return;
     FK_SCAN.defaultRules = d.default_rules||[];
@@ -3040,9 +3315,64 @@ function fkRenderScanRules(){
            '<option value="match"'+((tmode==='match')?' selected':'')+'>方向匹配</option>'+
          '</select>';
     }
-    if(r.type!=='macd_cross' && r.params && r.params.threshold!=null) h+='<label>阈值</label><input type="number" step="1" data-key="threshold" value="'+r.params.threshold+'">';
-    if(r.params && r.params.recent_bars!=null) h+='<label>近N根</label><input type="number" data-key="recent_bars" value="'+r.params.recent_bars+'">';
-    if(r.params && r.params.n!=null) h+='<label>周期</label><input type="number" data-key="n" value="'+r.params.n+'">';
+    if(r.type==='ma_cross'){
+      var ipm=r.indicator_params||{};
+      var maF=(ipm.fast!=null)?ipm.fast:5;
+      var maS=(ipm.slow!=null)?ipm.slow:10;
+      var mth=(r.params.threshold!=null)?r.params.threshold:'';
+      var mtmn=(r.params.trend_ma_n!=null)?r.params.trend_ma_n:60;
+      var mtlkb=(r.params.trend_lookback!=null)?r.params.trend_lookback:30;
+      var mtmode=(r.params.trend_mode!=null)?r.params.trend_mode:'match';
+      h+='<span style="color:#854f0b;font-size:12px">[仅日线]</span>';
+      h+='<label title="MA快线周期(默认5)">快线</label><input type="number" data-key="indicator_fast" value="'+maF+'" style="width:42px">';
+      h+='<label title="MA慢线周期(默认10)">慢线</label><input type="number" data-key="indicator_slow" value="'+maS+'" style="width:42px">';
+      h+='<label title="防缠绕阈值(%): 交叉处两线间距百分比须≥该值才算有效交叉, 滤震荡市反复缠绕假交叉; 留空/0=不过滤。默认0.3, 平底启动首金叉间距天然偏小, 过严会漏底部信号">防缠绕%</label><input type="number" step="0.1" data-key="threshold" value="'+mth+'" placeholder="0=全部">';
+      h+='<label title="趋势判定均线周期(慢速, 默认60): match模式下金叉仅在该均线整体向上时成立">趋势均线</label><input type="number" data-key="trend_ma_n" value="'+mtmn+'" style="width:42px">';
+      h+='<label title="趋势判定窗口根数(默认30)">趋势窗口</label><input type="number" data-key="trend_lookback" value="'+mtlkb+'" style="width:42px">';
+      h+='<select data-key="trend_mode" title="方向匹配=上穿+上升算金叉/下穿+下降算死叉(默认, 与MACD现行口径一致); 趋势驱动=上升中任一交叉算金叉(需配趋势过滤开关)">'+
+           '<option value="match"'+((mtmode==='match')?' selected':'')+'>方向匹配</option>'+
+           '<option value="trend"'+((mtmode==='trend')?' selected':'')+'>趋势驱动</option>'+
+         '</select>';
+    }
+    if(r.type==='kdj_cross'){
+      var ipk=r.indicator_params||{};
+      var kn=(ipk.n!=null)?ipk.n:9;
+      var km1=(ipk.m1!=null)?ipk.m1:3;
+      var km2=(ipk.m2!=null)?ipk.m2:3;
+      var kz=(r.params.zero_line!=null)?r.params.zero_line:'50';
+      var kth=(r.params.threshold!=null)?r.params.threshold:'';
+      var kop=(r.params.op!=null)?r.params.op:'gt';
+      var ktmn=(r.params.trend_ma_n!=null)?r.params.trend_ma_n:60;
+      var ktlkb=(r.params.trend_lookback!=null)?r.params.trend_lookback:30;
+      var ktmode=(r.params.trend_mode!=null)?r.params.trend_mode:'match';
+      h+='<label title="KDJ的RSV周期(默认9)">N</label><input type="number" data-key="indicator_n" value="'+kn+'" style="width:42px">';
+      h+='<label title="K平滑系数(默认3)">K值</label><input type="number" data-key="indicator_m1" value="'+km1+'" style="width:42px">';
+      h+='<label title="D平滑系数(默认3)">D值</label><input type="number" data-key="indicator_m2" value="'+km2+'" style="width:42px">';
+      h+='<label title="零线(KDJ中轴, 默认50): 阈值以 (K-零线) 为比较基准">零线</label><input type="number" step="1" data-key="zero_line" value="'+kz+'" placeholder="50">';
+      h+='<select data-key="op" title="比较算子">'+
+           '<option value="gt"'+((kop==='gt')?' selected':'')+'>大于 &gt;</option>'+
+           '<option value="ge"'+((kop==='ge')?' selected':'')+'>≥ 大于等于</option>'+
+           '<option value="lt"'+((kop==='lt')?' selected':'')+'>小于 &lt;</option>'+
+           '<option value="le"'+((kop==='le')?' selected':'')+'>≤ 小于等于</option>'+
+         '</select>';
+      h+='<label title="比较阈值: 对 (K-零线) 做该比较; 留空=不过滤(报全部交叉, 默认)。例: 金叉设-10+小于等于 = K≤40低位金叉才报">阈值</label><input type="number" step="1" data-key="threshold" value="'+kth+'" placeholder="留空=全部">';
+      h+='<label title="趋势判定均线周期(慢速, 默认60)">趋势均线</label><input type="number" data-key="trend_ma_n" value="'+ktmn+'" style="width:42px">';
+      h+='<label title="趋势判定窗口根数(默认30)">趋势窗口</label><input type="number" data-key="trend_lookback" value="'+ktlkb+'" style="width:42px">';
+      h+='<select data-key="trend_mode" title="方向匹配=上穿+上升算金叉/下穿+下降算死叉(默认, 与MACD现行口径一致); 趋势驱动=上升中任一交叉算金叉">'+
+           '<option value="match"'+((ktmode==='match')?' selected':'')+'>方向匹配</option>'+
+           '<option value="trend"'+((ktmode==='trend')?' selected':'')+'>趋势驱动</option>'+
+         '</select>';
+    }
+    if(r.type==='boll'){
+      var ipb=r.indicator_params||{};
+      var bn=(ipb.n!=null)?ipb.n:20, bp=(ipb.p!=null)?ipb.p:20, bk=(ipb.k!=null)?ipb.k:2;
+      h+='<label title="BOLL统计周期N(默认20)">N</label><input type="number" data-key="indicator_n" value="'+bn+'" style="width:42px">';
+      h+='<label title="BOLL中轨均线周期P(默认20; 0=同N)">P</label><input type="number" data-key="indicator_p" value="'+bp+'" style="width:42px">';
+      h+='<label title="BOLL标准差倍数M(默认2)">M</label><input type="number" step="0.1" data-key="indicator_k" value="'+bk+'" style="width:42px">';
+    }
+    if(r.type!=='macd_cross' && r.type!=='ma_cross' && r.type!=='kdj_cross' && r.type!=='boll' && r.params && r.params.threshold!=null) h+='<label>阈值</label><input type="number" step="1" data-key="threshold" value="'+r.params.threshold+'">';
+    if(r.type!=='boll' && r.params && r.params.recent_bars!=null) h+='<label>近N根</label><input type="number" data-key="recent_bars" value="'+r.params.recent_bars+'">';
+    if(r.type!=='boll' && r.params && r.params.n!=null) h+='<label>周期</label><input type="number" data-key="n" value="'+r.params.n+'">';
     h+='</span></div>';
   });
   document.getElementById('fkScanRules').innerHTML=h||'暂无规则';
@@ -3077,6 +3407,20 @@ function fkShortCode(real){
 //   该品种无期权(如中金所国债/股指, 期权库无记录) -> 回落显示前端推导的临近月份合约码(不再显示 N)。
 //   返回值已是 HTML(天数红色 span), 调用处不得再套 fkHtml。零额外行情订阅, 不影响速度。
 var OPT_DAYS_MAP = null;                       // {prefix(如 SHFE.ag): {d:剩余天数, u:'m2611'}}; null=未加载
+/* [2026-11-09] 郑商所合约码统一 4 位年月: t_option_expiry.underlying 存 CZCE.CJ701
+   (官方 3 位: 年份末位 7=2027 + 月份 01), 直接截出来显示会变成 CJ701, 与其它交易所
+   ag2612 这类 4 位码不一致、也看不出年份。仅归一化【展示文本】, 订阅/复制仍用官方原码。
+   跨十年按当前年份推基准(如 2031 年遇 x1 -> 2031), 不再写死补 '2'。 */
+function fkNormContractCode(code){
+  var s=String(code||'');
+  if(/^[A-Za-z]+\d{4}$/.test(s)) return s;              // 已是 4 位年月: 原样
+  var m=s.match(/^([A-Za-z]+)(\d)(\d{2})$/);            // 3 位年月: CJ701
+  if(!m) return s;                                       // 非标准码: 不猜
+  var nowY=new Date().getFullYear();
+  var y=Math.floor(nowY/10)*10+Number(m[2]);
+  if(y<nowY-1) y+=10;
+  return m[1]+String(y%100).padStart(2,'0')+m[3];
+}
 function fkSubPrefix(s){                       // KQ.m@SHFE.ag / SHFE.ag2508 -> SHFE.ag
   var t=String(s||'');
   var at=t.indexOf('@');
@@ -3100,7 +3444,7 @@ function fkSubLabel(real){
   var info=fkOptInfo(pre);                     // 同源临期合约(期权日历库)
   var html='';
   if(info){
-    var code=info.u || label;                  // 代码=临期期权标的期货短码(如 m2612), 与天数同源
+    var code=fkNormContractCode(info.u || label);  // 代码=临期期权标的期货短码, 郑商所3位统一补4位
     html=fkHtml(code || '');
     if(code && typeof info.d==='number')
       html+='[<span style="color:#ff4d4f;font-weight:600">'+info.d+'</span>]';
@@ -3117,8 +3461,8 @@ function fkSubLabelFromMain(s){
   var code=i>=0 ? t.slice(i+1) : t;
   var m=code.match(/^([A-Za-z]+?)(\d{2})(\d{2})$/);   // 真实合约含4位年月: TL2612
   if(m) return m[1]+m[2]+m[3];
-  var m3=code.match(/^([A-Za-z]+?)(\d)(\d{2})$/);     // 郑商所3位年月: UR509 -> 2025-09
-  if(m3) return m3[1]+'2'+m3[2]+m3[3];
+  var m3=code.match(/^([A-Za-z]+?)(\d)(\d{2})$/);     // 郑商所3位年月: CJ701 -> 2027-01
+  if(m3) return fkNormContractCode(code);
   // 主连(无月份) -> 推导临近月份: 国债/股指取最近季月; 商品取当月15日未过期则当月否则下月
   var at=t.indexOf('@');
   var rest=at>=0 ? t.slice(at+1) : t;        // CFFEX.TL
@@ -3143,6 +3487,22 @@ function fkSubLabelFromMain(s){
   }
   return prod+String(tY%100).padStart(2,'0')+String(tM).padStart(2,'0');
 }
+/* [2026-11-18 用户需求] 叉型查询按"页面上实际显示的合约"检索: 返回该行合约列 sub 中
+   展示的临期合约码(纯文本, 无 HTML/IVP/天数)。口径与 fkSubLabel 的代码部分完全一致:
+   有期权日历记录 -> 用其标的期货码(郑商所3位统一补4位); 否则前端推导近月。
+   数据全部来自页面已加载的 OPT_DAYS_MAP + 前端推导, 零 HTTP、零订阅, 不影响速度。
+   目的: 输入 t2612 这类快到期合约码时, 能命中对应主连信号行
+   (监控池只跑主连, 具体月份只作为合约列展示码)。 */
+function fkNearContractPlain(real){
+  var s=String(real||'');
+  if(!s) return '';
+  var label=fkSubLabelFromMain(s);                     // 前端推导近月合约码(主连/真实合约都兼容)
+  var pre=fkSubPrefix(s);
+  var info=pre?fkOptInfo(pre):null;
+  if(info) return fkNormContractCode(info.u || label); // 与 fkSubLabel 显示同源
+  var short=fkShortCode(s);                            // 真实合约短码: CFFEX.T2612 -> T2612
+  return label || short || '';
+}
 function fkLoadOptDays(){
   fetch(fkApiBase()+'api/optdays').then(function(r){return r.json();}).then(function(d){
     OPT_DAYS_MAP=(d&&d.data)||{};
@@ -3153,7 +3513,8 @@ setInterval(fkLoadOptDays, 1800000);           // 30min 刷新(期权到期日�
 /* [2026-11-02] 隐波百分位 IVP(Implied Volatility Percentile): 当前平值IV在过去一年(~250交易日)
    每日平值IV序列中的百分位——80%=比200天都高(偏贵,卖权为主); 接近0%=便宜(买权为主)。
    数据 /futureskline/api/ivp (owner: option_rate 扫描实时IV + t_option_iv_hist 历史落库);
-   历史样本 n>=60 才出 IVP; 不足时显示 IV 现值(灰色, 等历史积累)。颜色: >=80 红(贵) / <=20 绿(便宜) / 其余灰白。 */
+   历史样本 n>=20 才出 IVP(11-12 由 60 放宽, 覆盖新上市期权); 不足时显示 IV 现值(灰色, 等历史积累)。
+   不足一年的短样本会在 tooltip 标注实际交易日数。颜色: >=80 红(贵) / <=20 绿(便宜) / 其余灰白。 */
 var IVP_MAP = null;                            // {prefix: {iv, ivp, n, live}}; null=未加载
 var FK_IVP_PRE_SIG = '';
 // [2026-11-05] 当前页/监控池可见品种去重成前缀; 只上报这些, 后端异步插队优先拉取实时 IV。
@@ -3205,11 +3566,13 @@ function fkIvpHtml(pre){
   var staleTip = (v.live===false) ? '（实时隐波尚未就绪，暂用最近交易日收盘值；扫描暖机后自动切换）' : '';
   if(typeof v.ivp==='number'){
     var col = v.ivp>=80 ? '#ff4d4f' : (v.ivp<=20 ? '#2fbf71' : '#d9d9d9');
-    return ' <span style="color:'+col+';font-weight:600" title="隐波百分位 IVP: 当前平值隐波处于过去一年每日隐波序列的 '
+    // [2026-11-12] 短历史品种(新上市期权)标注真实交易日数, 避免被误读为「过去一年」
+    var nTip = '过去 '+(v.n||0)+' 个交易日'+((v.n && v.n<250) ? '(不足一年)' : '');
+    return ' <span style="color:'+col+';font-weight:600" title="隐波百分位 IVP: 当前平值隐波在'+nTip+'每日隐波序列中的 '
            +v.ivp+'% 分位'+(v.ivp>=80?'，偏贵(卖权为主)':(v.ivp<=20?'，偏便宜(买权为主)':''))+staleTip+'">'+v.ivp+'%</span>';
   }
   if(typeof v.iv==='number')
-    return ' <span style="color:#8a93a6" title="平值隐波现值(IVP 历史积累中, 满 60 个交易日后自动切换为百分位)'+staleTip+'">IV'+(v.iv*100).toFixed(1)+'%</span>';
+    return ' <span style="color:#8a93a6" title="平值隐波现值(IVP 历史积累中, 满 20 个交易日后自动切换为百分位)'+staleTip+'">'+(v.iv*100).toFixed(1)+'%</span>';
   return '';
 }
 function fkDeliveryDate(prod, year, mm){
@@ -3555,7 +3918,10 @@ function fkRenderHistTable(list){
     +'<th class="col-change">涨跌幅</th><th class="col-ma">MA60/20</th><th class="col-dir">方向</th><th class="col-signals">信号</th></tr></thead><tbody>';
   list.forEach(function(s,idx){
     var side=s.side||'long';
-    var clsDir=side==='short'?'down':'up';
+    // [2026-11-19 用户需求] 涨跌幅着色按【实际涨跌正负】而非多空方向: 涨红跌绿。
+    // 取 changePct 优先, 回落 change; 无数据用空类(中性)。多头跌也标绿, 空头涨也标红。
+    var _chg = (s.change_pct!=null&&!isNaN(s.change_pct))?s.change_pct:((s.change!=null&&!isNaN(s.change))?s.change:null);
+    var chgCls = (_chg==null)?'':(_chg>0?'up':(_chg<0?'down':''));
     var sym=s.symbol||'';
     var disp=s.display_name||s.real_symbol||sym;
     var tt=s.trigger_time||'';
@@ -3574,7 +3940,7 @@ function fkRenderHistTable(list){
       +'<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(s.period||'day')+'\')">'+fkHtml(disp)+'<span class="sub">'+(fkSubLabel(s.real_symbol) || fkHtml(sym))+'</span></td>'
       +'<td class="col-time">'+timeHtml+'</td>'
       +'<td class="col-price">'+priceHtml+'</td>'
-      +'<td class="col-change '+clsDir+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td>'
+      +'<td class="col-change '+chgCls+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td>'
       +'<td class="col-ma">'+fkMaTags(closeVal, s.ma60, s.ma20)+'</td>'
       +'<td class="col-dir '+side+'">'+(side==='short'?'空头':'多头')+'</td>'
       +'<td class="col-signals"><span class="fk-scan-tag '+side+'">'+fkHtml(s.name||s.type||s.rule_name||s.signal_type||'')+'</span></td>'
@@ -3622,6 +3988,26 @@ function fkToggleAuto(){
    幻影"的旧去重逻辑, 幻影始终并入(除非该标的周期未在下发范围)。
    [2026-10-22 二次裁定] 虚惊(unconfirmed=收盘未确认)改为【过滤】: 不并入、不展示、不报警;
    仅 pending(成型中)与 confirmed(收盘被真叉确认)两类幻影保留展示。 */
+/* [2026-11-09] 幻影行指标首屏兜底: 后端 MA 预热缓存尚未就绪时, 从同一 symbol 的
+   正式信号行借用同口径指标(MA60/20=本周期末根, 日线两列=日线方向), 让幻影行一进
+   页面就有参考数据; 后端缓存热了以后 e.* 精确值优先, 不再借用。 */
+function fkBorrowInd(it, r, side){
+  if(!r) return it;
+  var pool=(r[side]||[]).concat(r[side==='short'?'long':'short']||[]);
+  // [2026-11-10] 涨跌同样借用(后端昨结算缓存未热时首屏不留空); 后端精确值一到即优先
+  var keys=['ma60','ma20','day_ma20_dir','day_ma60_dir',
+            'boll_u_dir','boll_m_dir','boll_l_dir','change','change_pct','live_price'];
+  for(var i=0;i<pool.length;i++){
+    var o=pool[i];
+    if(!o||o.edge||o.symbol!==it.symbol) continue;
+    for(var j=0;j<keys.length;j++){
+      var k=keys[j];
+      if(it[k]==null && o[k]!=null) it[k]=o[k];
+    }
+    if(it.ma60!=null && it.boll_u_dir!=null) break;
+  }
+  return it;
+}
 function fkMergeEdge(results, edges){
   if(!edges||!edges.length||!results) return 0;
   var n=0;
@@ -3636,10 +4022,20 @@ function fkMergeEdge(results, edges){
     // [2026-10-22] display_name 取后端回传的中文合约名(如 胶合板主连), 回退 e.symbol 防缺字段
     var item={symbol:e.symbol, real_symbol:e.real_symbol||e.symbol, display_name:e.display_name||e.symbol,
               period:p, side:side, edge:true, edge_status:e.edge_status||'pending', close:e.close,
-              change_pct:e.change_pct, ma60:null, ma20:null,
+              // [2026-11-13] 检出时刻(真实落库时间)。与 trigger_time(K线柱起点)严格区分:
+              //   11-13 实锤「9:57 才出现 9:55 的死叉」= bar 起点 09:55, 价格走到 MACD
+              //   交叉阈值才在 09:57:03 落库, 属波动等待而非计算延迟。页面据此加小字说明。
+              detected_at:e.detected_at||null,
+              // [2026-11-10] 涨跌点数必须挂上: fkRenderRow 读 item.change, 旧版只挂 pct -> 恒 —
+              change:(e.change!=null?e.change:null), change_pct:(e.change_pct!=null?e.change_pct:null),
+              // [2026-11-09] 后端 api_scan_edge 已补 MA60/20 + 日MA20/60 + BOLL方向, 不再写死 null
+              ma60:(e.ma60!=null?e.ma60:null), ma20:(e.ma20!=null?e.ma20:null),
+              day_ma20_dir:e.day_ma20_dir, day_ma60_dir:e.day_ma60_dir,
+              boll_u_dir:e.boll_u_dir, boll_m_dir:e.boll_m_dir, boll_l_dir:e.boll_l_dir,
               signals:[{type:e.type, rule_id:e.rule_id, name:e.rule_name||e.type,
                         side:side, trigger_time:e.trigger_time, bar_time:e.bar_time}]};
     r[side]=r[side]||[];
+    fkBorrowInd(item, r, side);   // 冷启动首屏: 同 symbol 正式信号行借用同口径指标
     r[side].push(item);
     n++;
   });
@@ -3661,7 +4057,7 @@ function fkPollToday(){
     var results=d.results||{};
     fkMergeEdge(results, ed);        // 幻影信号并入(未闭合即报)
     Object.keys(results).forEach(function(p){
-      var r=results[p]; if(r&&r.ok) fkMergeResult(r,p,first);
+      var r=results[p]; if(r&&r.ok) fkMergeResult(r,p,first);   // first=首拍: 只登记基线不响铃
     });
     fkRenderAgg();
     fkIvpSyncPriority();          // [2026-11-05] 新产品出现才上报优先池(签名去重, 不重复请求)
@@ -3785,9 +4181,12 @@ function fkRunBatch(){
     if(FK_SCAN.running) FK_SCAN.timer=setTimeout(fkRunBatch, FK_SCAN.interval);
   });
 }
-function fkMergeResult(d,period,silent){
-  (d.long||[]).forEach(function(it){ it.period=period; FK_SCAN.agg.long.push(it); if(!silent) fkCheckAlertsItem(it,'long',period); });
-  (d.short||[]).forEach(function(it){ it.period=period; FK_SCAN.agg.short.push(it); if(!silent) fkCheckAlertsItem(it,'short',period); });
+function fkMergeResult(d,period,armOnly){
+  // [2026-11-25] 首拍也要登记去重基线: 旧版首拍 silent=true 直接跳过 fkCheckAlertsItem,
+  //   导致 lastAlerts 全空, 第二拍把当天全部信号当新增一次性响铃(含滴滴滴)。
+  //   armOnly=true = 只写 lastAlerts 不响铃; 之后真实新增才触发声音。
+  (d.long||[]).forEach(function(it){ it.period=period; FK_SCAN.agg.long.push(it); fkCheckAlertsItem(it,'long',period,armOnly); });
+  (d.short||[]).forEach(function(it){ it.period=period; FK_SCAN.agg.short.push(it); fkCheckAlertsItem(it,'short',period,armOnly); });
 }
 // ===== [2026-10-09] 模板视图过滤 + 非当前模板数据提示 =====
 function fkCurTpl(){
@@ -3885,9 +4284,10 @@ function fkRenderAgg(){
   // [2026-10-09] 模板视图过滤: 当前模板决定品种/周期口径(规则在 fkFlattenByTime 层过滤)
   var tpl=fkCurTpl();
   var effPeriods=fkEffectivePeriods(tpl);
+  var _hp=fkIsHidePhantom();   // [2026-11-18] 「不看幻影」: 过滤 MACD 幻影行与纯 KDJ 幻影行
   var longs=[], shorts=[];
-  (FK_SCAN.agg.long||[]).forEach(function(it){ if(fkTplItemMatch(it,tpl,effPeriods)) longs.push(it); });
-  (FK_SCAN.agg.short||[]).forEach(function(it){ if(fkTplItemMatch(it,tpl,effPeriods)) shorts.push(it); });
+  (FK_SCAN.agg.long||[]).forEach(function(it){ if(_hp && !fkItemHasVisibleSig(it)) return; if(fkTplItemMatch(it,tpl,effPeriods)) longs.push(it); });
+  (FK_SCAN.agg.short||[]).forEach(function(it){ if(_hp && !fkItemHasVisibleSig(it)) return; if(fkTplItemMatch(it,tpl,effPeriods)) shorts.push(it); });
   fkTplCheckOthers(FK_SCAN.agg);   // 非当前模板有数据 -> 左上角聚合提示
   var total=longs.length+shorts.length;
   document.getElementById('fkTotalCount').textContent=total;
@@ -3895,6 +4295,9 @@ function fkRenderAgg(){
   document.getElementById('fkHeadShort').textContent=shorts.length;
   document.getElementById('fkLongResult').innerHTML = longs.length? fkRenderTable(longs,'long') : '<div class="fk-scan-empty">暂无多头信号</div>';
   document.getElementById('fkShortResult').innerHTML = shorts.length? fkRenderTable(shorts,'short') : '<div class="fk-scan-empty">暂无空头信号</div>';
+  // [2026-11-10] 叉型查询浮窗开着时跟随页面 3s 轮询刷新: 纯内存重建, 零额外 HTTP
+  if(typeof FK_CROSS_OPEN!=='undefined' && FK_CROSS_OPEN &&
+     typeof fkCrossBuildRows==='function'){ fkCrossBuildRows(); fkCrossRender(); }
 }
 function fkRenderScanResult(d){
   var longs=d.long||[], shorts=d.short||[], total=longs.length+shorts.length;
@@ -3916,15 +4319,39 @@ function fkFlattenByTime(list){
      全局按触发时间倒序(近的在上), 同一时刻按品种名稳定排序。
      [2026-10-09] 选中模板时, 仅保留该模板规则命中的信号(三要素全用, 规则维度在此层过滤)。 */
   var tpl=fkCurTpl();
+  var _hp=fkIsHidePhantom();   // [2026-11-18] 「不看幻影」: 逐条滤掉 KDJ 幻影叉(sg.phantom); 历史视图同走此层
   var rows=[];
+  var markSort=!!(typeof FK_SCAN!=='undefined' && FK_SCAN.markSort);
   (list||[]).forEach(function(item){
     var sigs=(item.signals||[]);
+    if(_hp){ sigs = sigs.filter(function(s){ return !s.phantom; }); }
     if(tpl){ sigs = sigs.filter(function(s){ return fkTplSigMatch(item, s, tpl); }); }
     sigs.forEach(function(s){
-      rows.push({item:item, time:s.trigger_time||'', sig:s});
+      // [2026-11-16] 标注优先: 每行只算一次方向★(O(n)), 作为排序主键; 不额外查询/HTTP。
+      //   [2026-11-24] 矛盾行(看空遇多头/看多遇空头)此前 fkViewMarkSide 返回空->不置顶;
+      //     改为: 有任意标注(fkViewMarkAny)即置顶, 同向★(bull/bear)仍排在矛盾行之前。
+      //   排序键取三档: 2=同向★ / 1=仅标注(含矛盾) / 0=无标注, 兼容旧 bool 判断(非0即置顶)。
+      var mk=0;
+      if(markSort){
+        var _sym=item.real_symbol||item.symbol;
+        if(typeof fkViewMarkAny==='function' && fkViewMarkAny(_sym)){
+          mk=1;                                      // 有标注(含矛盾行)->置顶
+          var st=(typeof fkCrossSigState==='function')?fkCrossSigState(s):'';
+          if(!st){ var sd=s.side==='short'?'short':'long'; st=(sd==='short')?'death':'golden'; }
+          var _side=(typeof fkViewMarkSide==='function')?fkViewMarkSide(_sym, st):'';
+          if(_side) mk=2;                            // 同向★优先于矛盾行
+        }
+      }
+      rows.push({item:item, time:s.trigger_time||'', sig:s, _mk:mk});
     });
   });
   rows.sort(function(a,b){
+    // 标注行置顶(2026-11-24): _mk 三档 2=同向★ / 1=仅标注(含矛盾行) / 0=无标注;
+    //   同向★排最前, 矛盾标注行次之, 无标注垫底; 同档内再走原时间倒序口径。
+    if(markSort){
+      var ma=a._mk||0, mb=b._mk||0;
+      if(ma!==mb) return mb-ma;
+    }
     var ka=String(a.time).replace(/[^0-9]/g,''), kb=String(b.time).replace(/[^0-9]/g,'');
     if(ka!==kb) return ka<kb?1:-1;
     var na=String(a.item.display_name||a.item.symbol||''), nb=String(b.item.display_name||b.item.symbol||'');
@@ -3935,16 +4362,17 @@ function fkFlattenByTime(list){
 }
 function fkRenderTable(list, side){
   var rows=fkFlattenByTime(list);
-  var html='<table class="fk-scan-table"><thead><tr>'+
+  var html='<table class="fk-scan-table fk-rt-table"><thead><tr>'+
     '<th class="col-num">序号</th>'+
     '<th class="col-period">周期</th>'+
     '<th class="col-sym" title="合约列第二行显示临近子合约/剩余天数, 其后为平值隐波百分位 IVP(≥80%偏贵卖权为主, ≤20%偏便宜买权为主); 灰色 IV=历史积累中(满60交易日自动切百分位)">合约</th>'+
-    '<th class="col-time">触发时间</th>'+
+    '<th class="col-time" title="触发时间=该K线柱的起点; 幻影信号下方灰色小字为实际检出时刻, 两者相差属价格走到交叉阈值的等待">触发时间</th>'+
     '<th class="col-price">最新价/涨跌</th>'+
     '<th class="col-ma">MA60/20</th>'+
     '<th class="col-dma">日MA20/60</th>'+
     '<th class="col-boll" title="三个箭头依次为 BOLL 上/中/下轨方向, 按本行周期计算(5分钟行=5分钟BOLL)">BOLL方向</th>'+
     '<th class="col-signals">触发信号</th>'+
+    '<th class="col-colset" title="列显示设置"><span class="fk-colset-btn" onclick="fkOpenColVis(event)">⚙</span></th>'+
     '</tr></thead><tbody>';
   rows.forEach(function(row,idx){
     html+=fkRenderRow(row.item, idx+1, side, row.time, row.sig);
@@ -3970,10 +4398,11 @@ function fkMaTags(close, ma60, ma20){
    两列均为【日线口径的方向】(用户原始需求: "每个信号的日线的MA60/MA20的方向;
    BOLL线上中下轨的趋势方向"), 数据来自后端 pub_day_ind_map(300s 缓存, 全模板池)。
    样式与左侧 MA60/20 列同款 fk-ma-tag: ↑红(向上) ↓绿(向下) →灰(持平)。 */
-function fkDayArrow(v){
-  return v>0?'<span class="fk-ma-tag ma-r">↑</span>'
-        :(v<0?'<span class="fk-ma-tag ma-g">↓</span>'
-        :'<span class="fk-ma-tag" style="color:var(--muted)">→</span>');
+function fkDayArrow(v,hot){
+  var hc=hot?' fk-boll-hot':'';
+  return v>0?'<span class="fk-ma-tag ma-r'+hc+'">↑</span>'
+        :(v<0?'<span class="fk-ma-tag ma-g'+hc+'">↓</span>'
+        :'<span class="fk-ma-tag'+hc+'" style="color:var(--muted)">→</span>');
 }
 function fkDayMaCell(it){
   if(it.day_ma20_dir==null&&it.day_ma60_dir==null) return '<span style="color:var(--muted)">—</span>';
@@ -3986,13 +4415,19 @@ function fkDayMaCell(it){
 }
 function fkDayBollCell(it){
   if(it.boll_u_dir==null) return '<span style="color:var(--muted)">—</span>';
-  return fkDayArrow(it.boll_u_dir)+fkDayArrow(it.boll_m_dir)+fkDayArrow(it.boll_l_dir);
+  var u=it.boll_u_dir, m=it.boll_m_dir, l=it.boll_l_dir;
+  // [2026-11-19 用户需求] "上下下"(上↑中↓下↓) 或 "上上下"(上↑中↑下↓) 时三个箭头加粗。
+  // 即: 上轨向上(u>0) 且 下轨向下(l<0) 且 中轨非持平(m!=0) —— 布林张口/多头排列。
+  var hot = (u>0 && l<0 && m!==0 && m!=null);
+  return fkDayArrow(u,hot)+fkDayArrow(m,hot)+fkDayArrow(l,hot);
 }
 function fkRenderRow(item,idx,side,oneTime,oneSig){
   var side=side||item.side||'long';
   var sym=item.symbol;
-  var clsDir=side==='short'?'down':'up';
   var change=item.change, changePct=item.change_pct;
+  // [2026-11-19 用户需求] 涨跌着色按实际涨跌正负(涨红跌绿), 不再按多空: 多头跌标绿, 空头涨标红。
+  var _chg = (changePct!=null&&!isNaN(changePct))?changePct:((change!=null&&!isNaN(change))?change:null);
+  var chgCls = (_chg==null)?'':(_chg>0?'up':(_chg<0?'down':''));
   var changeHtml='—', pctHtml='—';
   if(change!=null && !isNaN(change)){
     var s=change>0?'+':'';
@@ -4024,39 +4459,81 @@ function fkRenderRow(item,idx,side,oneTime,oneSig){
     }
     tag='<span class="fk-scan-tag '+cls2+' '+ss+'" title="'+tip2+'">'+lbl+'</span>';
   } else {
-    tag='<span class="fk-scan-tag '+ss+'">'+fkHtml(sg.name||sg.type||sg.rule_name||sg.signal_type||'')+'</span>';
+    var _lbl=fkHtml(sg.name||sg.type||sg.rule_name||sg.signal_type||'');
+    // [2026-11-18] KDJ 幻影叉: 判定侧 sig.phantom=true 时标签前加"幻"字 + 琥珀虚线框,
+    //   与正常 KDJ 叉(实线红/绿)、MACD 幻影叉(紫色虚线)三者一眼可分。只影响展示,
+    //   不改排序/去重键, phantom_reasons(逆势叉/粘合叉)放 title 供悬停查看。
+    if(sg.phantom){
+      var _pr=(sg.phantom_reasons||[]).join('/')||'幻影';
+      tag='<span class="fk-scan-tag kdj-phantom '+ss+'" title="KDJ幻影叉('+fkHtml(_pr)+'): 逆势/粘合区间的交叉, 质量存疑, 供参考">幻'+_lbl+'</span>';
+    } else {
+      tag='<span class="fk-scan-tag '+ss+'">'+_lbl+'</span>';
+    }
   }
   var t=oneTime||'';
   // [2026-10-30] 统一走 fkFmtTrigTime(分钟=HH:MM 去秒, 日/周/月/季=MM-DD);
   //   旧实现两坑: ①整串时间戳的分钟行把秒一并显示("11:20:00");
   //   ②零点判断 "00:00:00".replace(':','')==='0000' 只替换首个冒号恒为 false, 日线路径永远显示不出月日
   var timeHtml=t?(fkFmtTrigTime(t, item.period)||'—'):'—';
+  // [2026-11-13] 幻影行在触发时间下追加「检出 HH:MM:SS」。
+  //   trigger_time = K线柱起点(09:55), detected_at = 交叉真正成立并落库的时刻(09:57:03);
+  //   两者差 1~2 分钟是价格走到阈值的等待, 不是结果算得慢。只加小字 + tooltip,
+  //   不改列结构、不改排序键、不改去重键(仍用 trigger_time)。
+  // [2026-11-26] 补齐 KDJ 幻影: MACD 幻影走独立幻影表(本就带 detected_at), KDJ 幻影走正式
+  //   信号表, 后端已把 scan_time 注入 sg.detected_at。两类幻影都显示; 普通金叉/死叉不显示。
+  var detHtml='', detTitle='';
+  var _detAt = item.edge ? item.detected_at : (sg.phantom ? sg.detected_at : null);
+  if(_detAt){
+    var dm=String(_detAt).match(/(\d{1,2}):(\d{2}):(\d{2})/);
+    if(dm){
+      var ds=('0'+dm[1]).slice(-2)+':'+dm[2]+':'+dm[3];
+      detHtml='<div style="font-size:10px;line-height:1.1;color:var(--muted);white-space:nowrap;margin-top:2px">检出 '+ds+'</div>';
+      detTitle='触发时间K线柱起点 '+fkHtml(timeHtml)+'，实际检出 '+fkHtml(ds)+'；差值是价格走到交叉阈值的等待，不是计算延迟';
+    }
+  }
   // [2026-10-12] 合约列: 平时只显示名称/主连码; 悬停浮现代码提示层(交易所码可复制/主连码), 移开消失
   var shortCode=fkShortCode(item.real_symbol||'');
   var cellAttr=shortCode?(' data-code="'+fkHtml(shortCode)+'" data-main="'+fkHtml(sym)+'"'):'';
-  return '<tr'+(item.edge?' class="fk-edge-row"':'')+'>'+
+  // [2026-11-16] 多空标注星号: 信号方向 ss(long=金叉/short=死叉) 与用户标注同向才显示。
+  //   sigState 用信号自身的交叉语义(sg.type/name 含 golden/金叉 -> golden; death/死叉 -> death),
+  //   而非面板 side —— 面板 long/short 是聚合分组, 单行信号 direction 以 sg 为准。
+  var _sigState=(typeof fkCrossSigState==='function')?fkCrossSigState(sg):'';
+  if(!_sigState) _sigState=(ss==='short')?'death':(ss==='long'?'golden':'');
+  var _vmStar=fkViewMarkHtml(item.real_symbol||sym, _sigState);
+  var _vmRowCls=fkViewMarkRowCls(item.real_symbol||sym, _sigState);
+  var _vmWarn=fkViewMarkWarnHtml(item.real_symbol||sym, _sigState);
+  var _vmConflict=(typeof fkViewMarkConflict==='function'&&fkViewMarkConflict(item.real_symbol||sym,_sigState))?'fk-vm-conflict':'';
+  var _rowCls=[item.edge?'fk-edge-row':'', _vmRowCls, _vmConflict].filter(Boolean).join(' ');
+  return '<tr'+(_rowCls?' class="'+_rowCls+'"':'')+'>'+
     '<td class="col-num">'+idx+'</td>'+
     '<td class="col-period">'+FK_PERIOD_LABELS[item.period||'day']+'</td>'+
-    '<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(item.period||'day')+'\')">'+fkHtml(item.display_name||item.real_symbol||sym)+'<span class="sub">'+(fkSubLabel(item.real_symbol) || fkHtml(sym))+'</span></td>'+
+    '<td class="col-sym"'+cellAttr+' onclick="fkOpenSym(\''+encodeURIComponent(sym)+'\',\''+(item.period||'day')+'\')">'+_vmWarn+_vmStar+fkHtml(item.display_name||item.real_symbol||sym)+'<span class="sub">'+(fkSubLabel(item.real_symbol) || fkHtml(sym))+'</span></td>'+
     // [2026-11-05] IVP 已由 fkSubLabel() 追加在合约列 sub(天数后面), 不再单开一列
-    '<td class="col-time">'+timeHtml+'</td>'+
+    '<td class="col-time"'+(detTitle?' title="'+detTitle+'"':'')+'>'+timeHtml+detHtml+'</td>'+
     // [2026-10-27] 最新价+涨跌幅合并一列腾宽度(用户裁定): 价在上, 涨跌%(点数)在下
-    '<td class="col-price"><div>'+(item.close!=null?Number(item.close).toFixed(2):'—')+'</div>'
-      +'<div class="'+clsDir+'" style="font-size:11px;white-space:nowrap">'+pctHtml+'('+changeHtml+')</div></td>'+
-    '<td class="col-ma">'+fkMaTags(item.close, item.ma60, item.ma20)+'</td>'+
+    // [2026-11-19 方案A] 最新价/涨跌改实时口径: live_price(后端实时 last)优先, 回落 bar 末根 close
+    '<td class="col-price"><div>'+(item.live_price!=null?Number(item.live_price).toFixed(2):(item.close!=null?Number(item.close).toFixed(2):'—'))+'</div>'
+      +'<div class="'+chgCls+'" style="font-size:11px;white-space:nowrap">'+pctHtml+'('+changeHtml+')</div></td>'+
+    '<td class="col-ma">'+fkMaTags(item.live_price!=null?item.live_price:item.close, item.ma60, item.ma20)+'</td>'+
     '<td class="col-dma">'+fkDayMaCell(item)+'</td>'+
     '<td class="col-boll">'+fkDayBollCell(item)+'</td>'+
     '<td class="col-signals">'+tag+'</td>'+
+    '<td class="col-colset"></td>'+
     '</tr>';
 }
-function fkCheckAlertsItem(item,side,period){
+function fkCheckAlertsItem(item,side,period,armOnly){
   if(!fkPeriodVisible(period)) return;   // [2026-09-28] 未勾选周期: 不推送/不响铃(后端仍全量抓取)
+  // [2026-11-25] 闭市静默: 服务重启/数据抖动仍会产生新 key, 收盘后不该响。
+  //   true = 只登记去重基线(不响铃/不弹通知), 保证开市首拍不因基线陈旧误报。
+  var _closed = !!(FK_SCAN.auto && FK_SCAN.auto.trading_now===false);
+  var _silent = !!armOnly || _closed;
   (item.signals||[]).forEach(function(sig){
     if(side!=='both' && sig.side && sig.side!==side)return;
     // 用触发时间(或 idx 兜底)作为去重键: idx 会随 K 线窗口滚动而变, trigger_time 稳定
     var key=period+'|'+item.symbol+'|'+sig.type+'|'+(sig.trigger_time||sig.idx||'');
     if(FK_SCAN.lastAlerts[key]) return;
     FK_SCAN.lastAlerts[key]=Date.now();
+    if(_silent) return;                   // 基线照记, 但不响铃/不弹通知
     fkScanAlert(item,sig,side,period);
   });
   var now=Date.now();
@@ -4079,6 +4556,15 @@ function fkScanAlert(item,sig,side,period){
   // 预警不再以独立 toast 框弹出(避免左上角堆叠挡住图表), 统一折叠进通知中心徽标:
   // 徽标默认收起只显示 "N 条信号通知", 点击展开列表; 声音提示保留。
   fkScanPlaySound();
+  // [2026-11-25] 同向标注信号额外「滴滴滴」: 看多遇金叉/看空遇死叉(即有★、非标黄矛盾行)。
+  //   去重沿用 fkCheckAlertsItem 的 lastAlerts(周期|合约|类型|触发时间), 同一根K线只响一次。
+  try{
+    var _st=(typeof fkCrossSigState==='function')?fkCrossSigState(sig):'';
+    if(_st && typeof fkViewMarkSide==='function' &&
+       fkViewMarkSide(item.real_symbol||item.symbol, _st)){
+      fkScanPlayMarkSound();
+    }
+  }catch(e){}
 }
 
 /* ===== 通知中心: 折叠存储 + 按时段分组展开 + 点击跳转K线 ===== */
@@ -4097,10 +4583,21 @@ function fkNotifyRender(){
   var nc=document.getElementById('fkNotifyCenter');
   var cnt=document.getElementById('fkNotifyCount');
   var list=document.getElementById('fkNotifyList');
+  var rs=document.getElementById('fkNotifyRestore');
+  var rsn=document.getElementById('fkNotifyRestoreN');
   if(!nc||!cnt||!list) return;
   // [2026-09-28] 通知中心同样按勾选周期过滤(未勾选周期不进徽标计数/列表)
   var arr=(FK_SCAN.alerts||[]).filter(function(a){return fkPeriodVisible(a.period);});
   cnt.textContent=String(arr.length);
+  // [2026-11-16] 用户手动关闭后: 徽标隐藏, 改在左上角显示极小铃铛(带累积条数), 点击可恢复。
+  if(FK_SCAN.notifyDismissed){
+    nc.style.display='none';
+    list.style.display='none';
+    if(rsn) rsn.textContent=String(arr.length);
+    if(rs) rs.style.display=arr.length?'flex':'none';
+    return;
+  }
+  if(rs) rs.style.display='none';
   nc.style.display=arr.length?'flex':'none';
   if(!arr.length){ list.style.display='none'; FK_SCAN.notifyOpen=false; return; }
   if(!FK_SCAN.notifyOpen){ list.style.display='none'; return; }
@@ -4137,6 +4634,20 @@ function fkNotifyToggle(e){
   FK_SCAN.notifyOpen=!FK_SCAN.notifyOpen;
   var ar=document.getElementById('fkNotifyArrow');
   if(ar) ar.innerHTML=FK_SCAN.notifyOpen?'&#9652;':'&#9662;';
+  fkNotifyRender();
+}
+// [2026-11-16] 手动关闭通知徽标: 会话内记忆, 左上角留小铃铛恢复入口
+function fkNotifyDismiss(e){
+  if(e){ e.stopPropagation(); }
+  FK_SCAN.notifyDismissed=true;
+  FK_SCAN.notifyOpen=false;
+  try{ sessionStorage.setItem('fkNotifyDismissed','1'); }catch(err){}
+  fkNotifyRender();
+}
+function fkNotifyRestore(e){
+  if(e){ e.stopPropagation(); }
+  FK_SCAN.notifyDismissed=false;
+  try{ sessionStorage.setItem('fkNotifyDismissed','0'); }catch(err){}
   fkNotifyRender();
 }
 function fkNotifyClose(){
@@ -4193,6 +4704,22 @@ function fkScanPlaySound(){
     osc.frequency.exponentialRampToValueAtTime(440,ctx.currentTime+0.15);
     gain.gain.setValueAtTime(0.3,ctx.currentTime); gain.gain.exponentialRampToValueAtTime(0.01,ctx.currentTime+0.25);
     osc.connect(gain); gain.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime+0.25);
+  }catch(e){}
+}
+// [2026-11-25] 同向标注信号专属「滴滴滴」三连音: 看多遇金叉/看空遇死叉时叠加,
+//   区别于普通信号的单声滑音; 标黄的矛盾行(fkViewMarkConflict)不触发。
+function fkScanPlayMarkSound(){
+  try{
+    if(!FK_SCAN.audioCtx)FK_SCAN.audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    var ctx=FK_SCAN.audioCtx, t0=ctx.currentTime;
+    for(var i=0;i<3;i++){
+      var osc=ctx.createOscillator(), gain=ctx.createGain(), s=t0+i*0.18;
+      osc.type='square'; osc.frequency.setValueAtTime(1320,s);
+      gain.gain.setValueAtTime(0.0001,s);
+      gain.gain.exponentialRampToValueAtTime(0.16,s+0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001,s+0.12);
+      osc.connect(gain); gain.connect(ctx.destination); osc.start(s); osc.stop(s+0.13);
+    }
   }catch(e){}
 }
 function fkRefreshTemplateList(){
@@ -4353,23 +4880,78 @@ fkInitScanPanel();
 // 实时 tab 由后台自动监控驱动: 打开页面即轮询「当天信号」, 不需要点「开始监控」
 setTimeout(function(){ fkPollToday(); }, 800);
 FK_SCAN.timerToday=setInterval(fkPollToday, 3000);
-// ===== 叉型查询: 当前金叉/死叉状态品种(数据= t_scan_signal_history 收盘定型信号, 后端 15s 缓存) =====
-var FK_CROSS={timer:null,period:'',state:'all',rows:[]};   // period=''=全部周期(默认置空)
+// ===== 叉型查询: 本交易日【页面已加载】的金叉/死叉信号(纯本地过滤, 零 HTTP) =====
+// [2026-11-10 用户裁定] 旧实现首次打开打 api/macd_state 查全历史(9 周期串行 SQL),
+//   GIL 风暴下 9~15s 才有内容; 现直接读 fkPollToday() 已填充的 FK_SCAN.agg,
+//   每字符 filter 毫秒级, 且随页面 3s 轮询(fkRenderAgg)自动刷新, 不再有独立定时器。
+//   口径随之变为「本交易日页面已显示的金叉/死叉信号」, 不含跨日延续的历史状态。
+var FK_CROSS={period:'',state:'all',rows:[]};   // period=''=全部周期(默认置空)
 var FK_CROSS_TYPE='';      // 用户输入缓冲(名称/代码模糊匹配)
-var FK_CROSS_OPEN=false;   // 弹窗是否已开(控制只加载一次)
+var FK_CROSS_OPEN=false;   // 弹窗是否已开(控制是否跟随页面轮询刷新)
+// [2026-11-18 性能] 输入防抖: 每敲一个字符原本会全量重建行 + 整表 innerHTML 重写两遍,
+//   中间态关键词(i/if)命中上百行时浏览器反复销毁/布局这些<tr> -> 逐字卡顿。
+//   改为定时器合并: 连续输入只在停手后渲染一次(空关键词仍立即渲染), 零 HTTP。
+var FK_CROSS_RENDER_TIMER=null;
+function fkCrossScheduleRender(delay){
+  if(FK_CROSS_RENDER_TIMER){ clearTimeout(FK_CROSS_RENDER_TIMER); FK_CROSS_RENDER_TIMER=null; }
+  var ms=(delay==null?90:delay);
+  if(ms<=0){ fkCrossRender(); return; }
+  FK_CROSS_RENDER_TIMER=setTimeout(function(){ FK_CROSS_RENDER_TIMER=null; fkCrossRender(); }, ms);
+}
+function fkCrossSigState(sg){
+  // 正式信号 type/rule_id 与幻影 signal_type 都是 macd_golden/macd_death; 中文名兜底
+  if(!sg) return '';
+  // 拼接全部候选字段再判, 避免 type 是别的分类名时短路掉含「金叉/死叉」的中文名
+  var k=[sg.type,sg.signal_type,sg.rule_id,sg.name,sg.rule_name].join(' ').toLowerCase();
+  if(k.indexOf('death')>=0 || k.indexOf('死叉')>=0) return 'death';
+  if(k.indexOf('golden')>=0 || k.indexOf('金叉')>=0) return 'golden';
+  return '';
+}
+function fkCrossBuildRows(){
+  // FK_SCAN.agg = 页面当天信号(含幻影), 一条金叉/死叉信号一行; 同 symbol+周期+状态+时间
+  // 的幻影/正式重复只留一条(正式优先), 避免弹窗里同一事件出现两遍。全程纯内存。
+  var out=[], seen={};
+  var _hp=fkIsHidePhantom();   // [2026-11-18] 「不看幻影」: 弹窗结果同样过滤两类幻影
+  var agg=(typeof FK_SCAN!=='undefined' && FK_SCAN.agg)?FK_SCAN.agg:{};
+  ['long','short'].forEach(function(side){
+    (agg[side]||[]).forEach(function(it){
+      if(_hp && !fkItemHasVisibleSig(it)) return;   // MACD 幻影行/纯幻影行整行跳过
+      (it.signals||[]).forEach(function(sg){
+        if(_hp && sg.phantom) return;               // KDJ 幻影叉逐条跳过
+        var st=fkCrossSigState(sg);
+        if(!st) return;
+        var tt=sg.trigger_time||sg.bar_time||'';
+        var key=[it.symbol||'',it.period||'',st,tt].join('|');
+        // [2026-11-18 用户需求] 附加"页面上显示的合约码": 合约列 sub 的临期合约(如 t2612)
+        //   与合约短码。仅来自页面本地函数, 零 HTTP; 供下方模糊查询按"页面有的数据"命中。
+        var near=(typeof fkNearContractPlain==='function')?fkNearContractPlain(it.real_symbol||it.symbol||''):'';
+        var row={state:st, symbol:it.symbol||'', display_name:it.display_name||it.symbol||'',
+                 near:near,
+                 period:it.period||'', trigger_time:tt,
+                 // [2026-11-19 方案A] 显示价实时口径优先(live_price), 回落 bar close/信号 close
+                 close:(it.live_price!=null?it.live_price:(it.close!=null?it.close:sg.close)),
+                 change_pct:(it.change_pct!=null?it.change_pct:sg.change_pct),
+                 edge:!!it.edge};
+        var old=seen[key];
+        if(old==null){ seen[key]=out.length; out.push(row); }
+        else if(!row.edge && out[old].edge){ out[old]=row; }   // 正式信号覆盖幻影
+      });
+    });
+  });
+  FK_CROSS.rows=out;
+  return out;
+}
 function fkCrossOpen(){
   var m=document.getElementById('fkCrossModal'); if(!m) return;
-  m.classList.add('on');
-  if(!FK_CROSS_OPEN){       // 首次打开才拉数据 + 起 30s 自刷, 后续输入只重渲染
-    FK_CROSS_OPEN=true;
-    fkCrossLoad();
-    if(FK_CROSS.timer) clearInterval(FK_CROSS.timer);
-    FK_CROSS.timer=setInterval(fkCrossLoad, 30000);
-  }
+  var first=!FK_CROSS_OPEN;   // [2026-11-18 性能] 只有真正首次打开才全量重建行;
+  m.classList.add('on');      //   逐字输入时弹窗已开, 集群化跳过重建(数据由 3s 轮询刷新)
+  FK_CROSS_OPEN=true;
+  if(first) fkCrossBuildRows();
+  fkCrossScheduleRender(0);   // 首次打开立刻渲染, 不防抖
 }
 function fkCrossClose(){
   var m=document.getElementById('fkCrossModal'); if(m) m.classList.remove('on');
-  if(FK_CROSS.timer){ clearInterval(FK_CROSS.timer); FK_CROSS.timer=null; }
+  if(FK_CROSS_RENDER_TIMER){ clearTimeout(FK_CROSS_RENDER_TIMER); FK_CROSS_RENDER_TIMER=null; } // 取消未落地的防抖渲染
   FK_CROSS_OPEN=false;
   FK_CROSS_TYPE='';
   FK_CROSS.period='';       // 2026-11-04: 关闭即重置周期, 下次进来默认置空(全部周期)
@@ -4384,28 +4966,23 @@ function fkCrossSetState(st){
   for(var k in map){ var b=document.getElementById(map[k]); if(b) b.className=(k===st)?'on':''; }
   fkCrossRender();
 }
-function fkCrossLoad(){
-  var sel=document.getElementById('fkCrossPeriod'); if(sel) FK_CROSS.period=sel.value||'';  // ''=全部周期
-  fetch(fkApiBase()+'api/macd_state?period='+encodeURIComponent(FK_CROSS.period))
-    .then(function(r){return r.json();})
-    .then(function(d){
-      if(!d||!d.ok){ fkCrossEmpty('查询失败'); return; }
-      FK_CROSS.rows=d.rows||[];
-      fkCrossRender();
-    })
-    .catch(function(){ fkCrossEmpty('网络错误'); });
+function fkCrossOnPeriod(){
+  var sel=document.getElementById('fkCrossPeriod');
+  FK_CROSS.period=(sel?sel.value:'')||'';
+  fkCrossBuildRows();      // 本地重建, 无网络
+  fkCrossRender();
 }
 function fkCrossEmpty(msg){
   var b=document.getElementById('fkCrossBody'); if(b) b.innerHTML='<div class="fk-cross-empty">'+fkHtml(msg)+'</div>';
 }
-function fkCrossSyncType(){           // 回填隐藏输入框 + 更新关键词展示 + 重渲染
+function fkCrossSyncType(){           // 回填隐藏输入框 + 更新关键词展示 + 防抖重渲染
   var inp=document.getElementById('fkCrossSearch'); if(inp) inp.value=FK_CROSS_TYPE;
   var kw=document.getElementById('fkCrossKw');
   if(kw){
     if(FK_CROSS_TYPE){ kw.textContent='搜索「'+FK_CROSS_TYPE+'」'; kw.className='fk-cross-kw'; }
     else { kw.textContent='输入以模糊查询…'; kw.className='fk-cross-kw empty'; }
   }
-  fkCrossRender();
+  fkCrossScheduleRender(90);          // [2026-11-18 性能] 逐字输入合并为停手后一次渲染
 }
 function fkCrossOnInput(){            // 隐藏输入框 input 事件(中文 IME 提交走这里)
   var inp=document.getElementById('fkCrossSearch');
@@ -4413,45 +4990,48 @@ function fkCrossOnInput(){            // 隐藏输入框 input 事件(中文 IME
   fkCrossSyncType();
 }
 function fkCrossRender(){
-  var st=FK_CROSS.state;
-  // [2026-11-04] 模糊查询: 按 名称/代码 过滤; 只显示当前处于金叉/死叉的品种(后端已限监控池)。
-  // 搜不到 -> 说明该代码当前无金叉/死叉(或非监控品种), 明确提示, 不捞出无关品种。
+  var st=FK_CROSS.state, pd=FK_CROSS.period;
+  // [2026-11-04] 模糊查询: 按 名称/代码 过滤; [2026-11-10] 数据源改为页面本地
+  //   FK_SCAN.agg 构建出的 FK_CROSS.rows(本交易日金叉/死叉信号), 周期下拉直接本地过滤。
+  //   [2026-11-18 用户裁定] 改为"只按页面上显示的数据查": 除名称/主连码外, 把合约列 sub
+  //   显示的临期合约码(如 t2612 / T2612)也纳入 hay —— 用户看到页面上写着 t2612, 输入
+  //   就应查到该行, 不再局限主连码。纯内存匹配, 零 HTTP。
+  //   搜不到 -> 说明本交易日页面信号里没有该代码, 明确提示, 不捞出无关品种。
   var kw=FK_CROSS_TYPE.trim().toLowerCase();
   var list=FK_CROSS.rows.filter(function(r){
     if(st!=='all' && r.state!==st) return false;
+    if(pd && r.period!==pd) return false;
     if(kw){
-      var hay=((r.display_name||'')+' '+(r.symbol||'')+' '+(r.code||'')).toLowerCase();
+      var hay=((r.display_name||'')+' '+(r.symbol||'')+' '+(r.code||'')+' '+(r.near||'')).toLowerCase();
       if(hay.indexOf(kw)<0) return false;
     }
     return true;
   });
   var cnt=document.getElementById('fkCrossCount');
-  if(cnt) cnt.textContent=list.length+' 个品种'+(kw?(' (匹配「'+kw+'」)'):'');
+  if(cnt) cnt.textContent=list.length+' 条信号'+(kw?(' (匹配「'+kw+'」)'):'');
   if(!list.length){
-    if(kw) fkCrossEmpty('未找到「'+kw+'」匹配的当前金叉/死叉品种 —— 该代码当前无金叉/死叉，或非监控品种');
-    else fkCrossEmpty('该周期暂无金叉/死叉状态品种');
+    if(kw) fkCrossEmpty('本交易日页面信号中未找到「'+kw+'」匹配的金叉/死叉');
+    else if(pd) fkCrossEmpty('本交易日该周期页面暂无金叉/死叉信号');
+    else fkCrossEmpty('本交易日页面暂无金叉/死叉信号');
     return;
   }
-  var h='<table><thead><tr><th>状态</th><th>品种</th><th>代码</th><th>周期</th><th>触发时间</th><th>现价</th><th>涨跌幅</th><th>隐波</th></tr></thead><tbody>';
+  // [2026-11-18 用户裁定] 查询面板只保留到「现价」: 删掉其后的 涨跌幅 / 隐波 两列,
+  //   窄下来后一版即可显示全部数据。类型/品种/代码(含临期合约显示码)/周期/触发时间/现价 全保留。
+  var h='<table><thead><tr><th>类型</th><th>品种</th><th>代码</th><th>周期</th><th>触发时间</th><th>现价</th></tr></thead><tbody>';
   list.forEach(function(r){
     var cls=r.state==='golden'?'golden':'death';
-    var txt=r.state==='golden'?'金叉中':'死叉中';
-    var chg='—', chc='';
-    if(r.change_pct!=null){
-      chg=(r.change_pct>0?'+':'')+r.change_pct+'%';
-      chc=r.change_pct>0?' style="color:var(--up)"':(r.change_pct<0?' style="color:var(--down)"':'');
-    }
-    h+='<tr onclick="fkOpenSym(\''+encodeURIComponent(r.symbol)+'\',\''+(r.period||FK_CROSS.period)+'\')">'
+    var txt=r.state==='golden'?'金叉':'死叉';
+    var _vmCls=fkViewMarkRowCls(r.symbol, r.state);
+    var _vmConflict=(typeof fkViewMarkConflict==='function'&&fkViewMarkConflict(r.symbol,r.state))?'fk-vm-conflict':'';
+    var _vmRowCls=[_vmCls,_vmConflict].filter(Boolean).join(' ');
+    h+='<tr'+(_vmRowCls?' class="'+_vmRowCls+'"':'')+' onclick="fkOpenSym(\''+encodeURIComponent(r.symbol)+'\',\''+(r.period||FK_CROSS.period)+'\')">'
       +'<td><span class="fk-cross-badge '+cls+'">'+txt+'</span></td>'
-      +'<td>'+fkHtml(r.display_name||r.symbol)+'</td>'
-      +'<td style="color:var(--muted)">'+fkHtml(r.symbol)+'</td>'
+      +'<td>'+fkViewMarkWarnHtml(r.symbol, r.state)+fkViewMarkHtml(r.symbol, r.state)+fkHtml(r.display_name||r.symbol)+'</td>'
+      +'<td style="color:var(--muted)">'+fkHtml(r.symbol)
+        +(r.near?('<div style="font-size:10.5px;color:var(--accent)">'+fkHtml(r.near)+'</div>'):'')+'</td>'
       +'<td style="color:var(--muted)">'+fkHtml(r.period||'—')+'</td>'
-      +'<td>'+fkHtml(r.trigger_time||'—')+'</td>'
-      +'<td>'+(r.close==null?'—':r.close)+'</td>'
-      +'<td'+chc+'>'+chg+'</td>'
-      // [2026-11-04 用户需求] 浮窗增加隐波百分比列: 复用监控列同源 IVP_MAP(30min 刷新),
-      // 键=fkSubPrefix(主连/子合约 -> 交易所.品种); 无数据(非期权品种/样本不足)显示 —。
-      +'<td>'+(fkIvpHtml(fkSubPrefix(r.symbol))||'<span style="color:var(--muted)">—</span>')+'</td></tr>';
+      +'<td>'+fkHtml(fkFmtTrigTime(r.trigger_time, r.period)||'—')+'</td>'
+      +'<td>'+(r.close==null?'—':r.close)+'</td></tr>';
   });
   h+='</tbody></table>';
   var b=document.getElementById('fkCrossBody'); if(b) b.innerHTML=h;
@@ -4477,6 +5057,15 @@ document.addEventListener('keydown', function(e){
 '''
 
 
+
+
+def _no_cache_page(html):
+    """[2026-11-16] 页面禁缓存: 标注/监控脚本迭代后刷新即拿新版, 避免旧脚本缓存导致功能异常。"""
+    resp = make_response(html)
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
 
 
 def scan_monitor_page():
@@ -4566,7 +5155,7 @@ def scan_monitor_page():
             '</script>')
     doc += _fk_scan_script()
     doc += '</body></html>'
-    return doc
+    return _no_cache_page(doc)
 
 
 # ==================== Flask 路由 ====================
@@ -4577,8 +5166,8 @@ def futures_kline_page():
         # 2026-10-09 需求裁定: 打开期货K线默认落地【全市场信号监控整页】(原右下角"监控"
         # 按钮对应的界面); 原主连列表/K线行情退居 ?view=list, 由监控页悬浮按钮跳转进入。
         if request.args.get("view", "").strip() == "list":
-            return _build_list_html()
-        return scan_monitor_page()
+            return _no_cache_page(_build_list_html())
+        return scan_monitor_page()   # 内部已 _no_cache_page 包装
     # 支持 ?symbol=X&period=5m : 通知中心跳转时带上信号所属周期
     period = request.args.get("period", "").strip()
     mark_ts = request.args.get("mark_ts", "").strip()
@@ -5877,6 +6466,217 @@ def _attach_day_ind(result):
                 it["boll_l_dir"] = d.get("boll_l_dir")
 
 
+def _attach_live_change(result):
+    """[2026-11-19 方案A] 行级"最新价/涨跌"改实时口径: last_price − 昨结算。
+
+    用户反馈"碳酸锂涨跌对不上": 旧行级涨跌=该行周期末根 bar 收盘−昨结, 不同周期
+    bar 收盘时点不同(5m 实时 / 60m 滞后≤60min / quarter-month 落后一整个交易日),
+    大波动品种同屏各行涨跌互不一致、且与行情软件对不上。改为统一实时口径后全行一致。
+    数据源=_EDGE_IND["quote"](后台 5s 从已有行情槽内存快照刷新, 含 last+昨结),
+    请求路径只读内存字典, 零 HTTP/零订阅/零 wait_update —— 性能红线全不碰。
+    qmap 未热的 symbol 保持扫描层原口径回落(扫描层 get_quote 每拍自带 last)。
+    close 字段不动(落库 close_price/信号上下文依赖 bar 口径); 实时价另挂 live_price。
+    """
+    if not isinstance(result, dict):
+        return
+    lists = []
+    if "long" in result or "short" in result:
+        lists = [result.get("long"), result.get("short")]
+    else:
+        for v in result.values():
+            if isinstance(v, dict):
+                lists.append(v.get("long"))
+                lists.append(v.get("short"))
+    _ensure_edge_ind_prewarm()
+    now = time.time()
+    with _EDGE_IND["lock"]:
+        qmap = dict(_EDGE_IND["quote"])
+    for lst in lists:
+        for it in (lst or []):
+            if not it:
+                continue
+            ent = qmap.get(it.get("symbol"))
+            if not (ent and now - ent[0] < _EDGE_QUOTE_TTL):
+                continue
+            pre = ent[1] if (ent[1] and ent[1] > 0) else None
+            last = ent[2] if (len(ent) > 2 and ent[2] and ent[2] > 0) else None
+            if not (pre and last):
+                continue
+            it["live_price"] = round(last, 4)
+            it["change"] = round(last - pre, 4)
+            it["change_pct"] = round((last - pre) / pre * 100, 2)
+
+
+# ============================================================================
+# 🔴 [2026-11-09] 幻影信号行补齐 MA60/20 + 日线 MA/BOLL 方向
+# ----------------------------------------------------------------------------
+# 用户反馈: 幻影金叉/死叉所在行「MA60/20」「日MA20/60」「BOLL方向」三列恒 '—'。
+# 根因: ① /api/scan/edge 的 rows 来自 t_scan_edge_signal(只存 close/change_pct),
+#       ② 正式信号的日线两列由后端 _attach_day_ind 挂载, 而幻影是【前端 fkMergeEdge
+#          合并】的, 发生在后端挂载之后, 完全没走这一步;
+#       ③ fkMergeEdge 里 ma60/ma20 更被写死为 null。
+# 修法(零表结构变更 / 请求路径零重计算):
+#   - 日线两列: 直接复用 _attach_day_ind(内部 pub_day_ind_map 300s 缓存 + 后台预热),
+#     与正式信号完全同源同口径。
+#   - 本周期 MA60/20: 后台线程按 (symbol,period) 从 K线仓库已收盘窗口现算(与正式信号
+#     行级末根同口径), 写 300s 内存缓存; 请求路径只读缓存。冷标的登记即触发预热,
+#     1~2 个轮询周期(2~5s)内补齐, 首屏由前端 fkBorrowInd 从同 symbol 正式信号借用。
+#
+# [2026-11-10] 追加: 幻影行「最新价/涨跌」恒 '—(—)'。
+# 根因: ④ detect_edge_signals 构造 item 时只填 close/bar_time/..., 从未算 change_pct,
+#       save_edge_signals 于是把 NULL 写进 t_scan_edge_signal —— 实锤全表 2152/2152
+#       为 NULL, 不是"偶发丢失/不稳定", 是从来没算过; 表结构里也没有 change(点数)列;
+#       ⑤ fkMergeEdge 只挂 change_pct 不挂 change, fkRenderRow 读 item.change 恒 undefined。
+# 修法: 不动表结构、不动实时扫描链路 —— 后台线程每 5s 从【已有】行情槽的缓存(纯内存)
+#       刷 pre_settlement, API 层用该行自身 close_price 按【昨结算】口径现算
+#       change/change_pct(与正式信号 / 期货监控完全同口径), 请求路径只读内存字典。
+#       用 close_price 而非 quote.last_price, 保证「显示的价格」与「涨跌」对应同一价。
+#       首屏缓存未热时前端 fkBorrowInd 借同 symbol 正式信号行, 后端值一到即优先。
+# ============================================================================
+_EDGE_IND = {"lock": threading.RLock(), "ma": {}, "quote": {},
+             "seen": set(), "on": False, "qon": False}
+_EDGE_MA_TTL = 300.0
+_EDGE_QUOTE_TTL = 30.0
+
+
+def _edge_ind_prewarm_loop():
+    """后台每 60s 重算所有见过的 (symbol,period) 本周期 MA60/20, 只写内存缓存。"""
+    while True:
+        try:
+            with _EDGE_IND["lock"]:
+                keys = sorted(k for k in _EDGE_IND["seen"] if k[0])
+            for sym, per in keys:
+                ma60 = ma20 = None
+                try:
+                    from services import scan_store as _sst
+                    bars = _sst.load_window(sym, per)
+                    if bars is not None and len(bars) >= 60:
+                        closes = list(bars["close"])
+                        ma60 = _sst._ma_at(closes, len(closes) - 1, 60)
+                        ma20 = _sst._ma_at(closes, len(closes) - 1, 20)
+                except Exception:
+                    pass
+                with _EDGE_IND["lock"]:
+                    _EDGE_IND["ma"][(sym, per)] = (time.time(), ma60, ma20)
+        except Exception:
+            pass
+        time.sleep(60.0)
+
+
+def _edge_quote_prewarm_loop():
+    """后台每 5s 从【已有】行情槽的缓存刷新昨结算, 供幻影行算涨跌。
+
+    🔴 只用 _get_slot() 读已存在的槽, 绝不 _get_auto_slot()(会建新连接 / 抢监控账户);
+    🔴 只读 slot.get_quotes() 内存快照, 不 wait_update / 不 get_quote / 不新建订阅。
+    无槽或无行情时静默跳过, 前端 fkBorrowInd 会从同 symbol 正式信号行借用。
+    """
+    while True:
+        try:
+            slot = _get_slot()
+            if slot is not None:
+                cached = slot.get_quotes() or []
+                now = time.time()
+                qmap = {}
+                for q in cached:
+                    sym = q.get("symbol") if isinstance(q, dict) else None
+                    if not sym:
+                        continue
+                    try:
+                        pre = float(q.get("pre_settlement") or 0)
+                    except (TypeError, ValueError):
+                        pre = 0.0
+                    if pre <= 0:
+                        # 个别无昨结算的合约回落昨收(与 market_data._calc_pct_change 同口径)
+                        try:
+                            pre = float(q.get("pre_close") or 0)
+                        except (TypeError, ValueError):
+                            pre = 0.0
+                    # [2026-11-19 方案A] 行级涨跌改实时口径: qmap 额外缓存实时最新价 last,
+                    #   涨跌=last−昨结(与行情软件一致), 不再用"各周期末根 bar 收盘−昨结"。
+                    try:
+                        last = float(q.get("last_price") or 0)
+                    except (TypeError, ValueError):
+                        last = 0.0
+                    if pre > 0:
+                        qmap[sym] = (now, pre, last)
+                if qmap:
+                    with _EDGE_IND["lock"]:
+                        _EDGE_IND["quote"] = qmap
+        except Exception:
+            pass
+        time.sleep(5.0)
+
+
+def _ensure_edge_ind_prewarm():
+    with _EDGE_IND["lock"]:
+        need_ma = not _EDGE_IND["on"]
+        need_q = not _EDGE_IND["qon"]
+        if need_ma:
+            _EDGE_IND["on"] = True
+        if need_q:
+            _EDGE_IND["qon"] = True
+    if need_ma:
+        threading.Thread(target=_edge_ind_prewarm_loop, daemon=True,
+                         name="edge-ind-prewarm").start()
+    if need_q:
+        threading.Thread(target=_edge_quote_prewarm_loop, daemon=True,
+                         name="edge-quote-prewarm").start()
+
+
+def _attach_edge_ind(rows):
+    """给幻影行挂 ma60/ma20(本周期) + 日线两列 + change/change_pct(昨结算口径)。
+
+    请求路径只读内存: 冷标的仅登记, 由后台线程补齐(首屏前端另有借用兜底)。
+    """
+    if not rows:
+        return
+    _ensure_edge_ind_prewarm()
+    now = time.time()
+    with _EDGE_IND["lock"]:
+        qmap = dict(_EDGE_IND["quote"])
+        for e in rows:
+            k = (e.get("symbol"), e.get("period"))
+            if k[0] and k not in _EDGE_IND["seen"]:
+                _EDGE_IND["seen"].add(k)
+            ent = _EDGE_IND["ma"].get(k)
+            if ent and now - ent[0] < _EDGE_MA_TTL:
+                if ent[1] is not None:
+                    e["ma60"] = ent[1]
+                if ent[2] is not None:
+                    e["ma20"] = ent[2]
+    # 涨跌: 用该行自身 close_price 与后台刷新的昨结算现算, 与正式信号/期货监控同口径。
+    # 库里 change_pct 历史全 NULL(2152/2152), 故不依赖它; 若未来源头补齐则作回落。
+    for e in rows:
+        try:
+            cv = float(e.get("close")) if e.get("close") is not None else None
+        except (TypeError, ValueError):
+            cv = None
+        if cv is None or cv <= 0:
+            continue
+        ent = qmap.get(e.get("symbol"))
+        pre = ent[1] if (ent and now - ent[0] < _EDGE_QUOTE_TTL and ent[1] > 0) else None
+        # [2026-11-19 方案A] 涨跌用实时 last(与行情软件一致); 无 last 回落 bar 收盘口径
+        last_p = ent[2] if (ent and len(ent) > 2 and ent[2] and ent[2] > 0) else None
+        if pre:
+            base = last_p if last_p else cv
+            chg = base - pre
+            e["change"] = round(chg, 2)
+            e["change_pct"] = round(chg / pre * 100, 2)
+            if last_p:
+                e["live_price"] = last_p   # 前端"最新价"列实时口径优先显示
+        elif e.get("change_pct") is not None:
+            # 缓存未热但库里有 pct: 由 pct + close 反推点数, 避免点数那半边仍显示 —
+            try:
+                pct = float(e["change_pct"])
+                base = cv * 100.0 / (100.0 + pct) if (100.0 + pct) > 0 else None
+                if base and base > 0:
+                    e["change"] = round(cv - base, 2)
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+    # 日线两列与正式信号同源(300s 缓存 + 后台预热, 请求路径不碰 DB)
+    _attach_day_ind({"long": rows, "short": []})
+
+
 def api_scan_multi_latest():
     """返回【本盘累积】结果(开盘->当前时间, 按触发时间排序)供前端轮询渲染。
 
@@ -5895,11 +6695,13 @@ def api_scan_multi_latest():
             return jsonify({"ok": True, "period": period, "result": None, "session": sess})
         res = mon.session_latest(period, order=order)
         _attach_day_ind(res)
+        _attach_live_change(res)
         return jsonify({"ok": True, "period": period,
                         "result": res,
                         "session": sess})
     results = _filter_periods_payload(mon.session_latest(order=order), allowed)
     _attach_day_ind(results)
+    _attach_live_change(results)
     return jsonify({"ok": True, "results": results, "session": sess})
 
 
@@ -5914,6 +6716,54 @@ _EDGE_HTTP_LOCK = threading.Lock()
 _TODAY_HTTP_TTL = 2.0
 _TODAY_HTTP_CACHE = {}                    # (period, order) -> (ts, payload)
 _TODAY_HTTP_LOCK = threading.Lock()
+# 🔴 [2026-11-13 GIL 长尾治理] 重算单飞锁(不改变 TTL / 实时性 / 响应结构)。
+#   旧行为: TTL 过期的瞬间若多个页面轮询请求并发进来, 它们都会判 miss 并各自跑
+#   一遍 DB+计算。11-13 cross_trace.log 实锤 09:55:47 一条 TODAY fresh(10.56s)
+#   后紧跟 4 条 hit —— 说明确有多个请求同时挤在慢路径上, 把已饱和的 GIL 再放大。
+#   改法: miss 后先抢重算锁, 抢到后【再查一次缓存】(前一个请求可能刚写好)命中即
+#   返回; 只有真正需要重算的那个请求执行 DB+计算。其余请求最多等一次重算耗时,
+#   总 CPU 从 N 份降到 1 份。锁外的 TTL 快查保持不变, 命中路径零开销。
+#   回滚: 把两个锁换成 contextlib.nullcontext() 即恢复旧行为。
+_EDGE_RECOMPUTE_LOCK = threading.Lock()
+_TODAY_RECOMPUTE_LOCK = threading.Lock()
+
+
+def _edge_cache_lookup(period):
+    """TTL 内返回缓存 payload(带 hit 日志), 未命中返回 None。"""
+    try:
+        with _EDGE_HTTP_LOCK:
+            hit = _EDGE_HTTP_CACHE.get(period)
+        now = time.time()
+        if hit is not None and _EDGE_HTTP_TTL > 0 and now - hit[0] < _EDGE_HTTP_TTL:
+            try:
+                from services import cross_trace as _ct
+                _ct.get_logger().info("EDGE API hit period=%s age=%.2fs rows=%d",
+                                      period, now - hit[0], len(hit[1].get("edge", [])))
+            except Exception:
+                pass
+            return hit[1]
+    except Exception:
+        pass
+    return None
+
+
+def _today_cache_lookup(period, order):
+    """TTL 内返回缓存 payload(带 hit 日志), 未命中返回 None。"""
+    try:
+        with _TODAY_HTTP_LOCK:
+            hit = _TODAY_HTTP_CACHE.get((period, order))
+        now = time.time()
+        if hit is not None and _TODAY_HTTP_TTL > 0 and now - hit[0] < _TODAY_HTTP_TTL:
+            try:
+                from services import cross_trace as _ct
+                _ct.get_logger().info("TODAY API hit period=%s order=%s age=%.2fs",
+                                      period, order, now - hit[0])
+            except Exception:
+                pass
+            return hit[1]
+    except Exception:
+        pass
+    return None
 
 
 def api_scan_edge():
@@ -5931,43 +6781,41 @@ def api_scan_edge():
     请求付费重算。回滚: _EDGE_HTTP_TTL 置 0 即恢复每次现算。
     """
     period = (request.args.get("period", "") or "").strip() or None
-    try:
-        with _EDGE_HTTP_LOCK:
-            hit = _EDGE_HTTP_CACHE.get(period)
-        now = time.time()
-        if hit is not None and _EDGE_HTTP_TTL > 0 and now - hit[0] < _EDGE_HTTP_TTL:
+    _hit = _edge_cache_lookup(period)
+    if _hit is not None:
+        return jsonify(_hit)
+    # [2026-11-13] 重算单飞: 只有抢到锁的那个请求真正跑 DB+计算; 其余请求
+    #   等锁后重查缓存即命中, 不再各自重复算一遍(TTL/响应结构一字未动)。
+    with _EDGE_RECOMPUTE_LOCK:
+        _hit = _edge_cache_lookup(period)
+        if _hit is not None:
+            return jsonify(_hit)
+        try:
+            from services import scan_store as _sst
+            from services import cross_trace as _ct
+            # 交易日起点(昨 21:00)作为下界, 与 /multi/today 的交易日视图一致
             try:
-                from services import cross_trace as _ct
-                _ct.get_logger().info("EDGE API hit period=%s age=%.2fs rows=%d",
-                                      period, now - hit[0], len(hit[1].get("edge", [])))
+                from services import scan_engine as _se
+                _start, _end = _se.trading_day_range()
+            except Exception:
+                _start = None
+            _t0 = time.time()
+            rows = _sst.query_edge_signals(period=period, since_dt=_start, limit=400)
+            # [2026-11-09] 幻影行补齐 MA60/20 + 日MA20/60 + BOLL方向: 只读内存缓存
+            _attach_edge_ind(rows)
+            _ct.get_logger().info("EDGE API fresh period=%s compute=%.2fs rows=%d with_ma=%d",
+                                  period, time.time() - _t0, len(rows),
+                                  sum(1 for e in rows if e.get("ma60") is not None))
+            payload = {"ok": True, "edge": rows}
+            try:
+                with _EDGE_HTTP_LOCK:
+                    _EDGE_HTTP_CACHE[period] = (time.time(), payload)
             except Exception:
                 pass
-            return jsonify(hit[1])
-    except Exception:
-        pass
-    try:
-        from services import scan_store as _sst
-        from services import cross_trace as _ct
-        # 交易日起点(昨 21:00)作为下界, 与 /multi/today 的交易日视图一致
-        try:
-            from services import scan_engine as _se
-            _start, _end = _se.trading_day_range()
-        except Exception:
-            _start = None
-        _t0 = time.time()
-        rows = _sst.query_edge_signals(period=period, since_dt=_start, limit=400)
-        _ct.get_logger().info("EDGE API fresh period=%s compute=%.2fs rows=%d",
-                              period, time.time() - _t0, len(rows))
-        payload = {"ok": True, "edge": rows}
-        try:
-            with _EDGE_HTTP_LOCK:
-                _EDGE_HTTP_CACHE[period] = (time.time(), payload)
-        except Exception:
-            pass
-        return jsonify(payload)
-    except Exception as e:
-        print(f"[期货K线] 幻影信号查询失败: {e}")
-        return jsonify({"ok": False, "error": str(e), "edge": []})
+            return jsonify(payload)
+        except Exception as e:
+            print(f"[期货K线] 幻影信号查询失败: {e}")
+            return jsonify({"ok": False, "error": str(e), "edge": []})
 
 
 def api_scan_multi_today():
@@ -5982,59 +6830,56 @@ def api_scan_multi_today():
     order = (request.args.get("order", "desc") or "desc").lower()
     # 🔴 [2026-10-28] 2s TTL 响应快照(见 api_scan_edge 注释): 盘中 GIL 风暴下
     #   重复轮询请求直接回内存快照, 只有 TTL 过后第一个请求付费重算。
-    try:
-        with _TODAY_HTTP_LOCK:
-            hit = _TODAY_HTTP_CACHE.get((period, order))
-        now = time.time()
-        if hit is not None and _TODAY_HTTP_TTL > 0 and now - hit[0] < _TODAY_HTTP_TTL:
+    _hit = _today_cache_lookup(period, order)
+    if _hit is not None:
+        return jsonify(_hit)
+    # [2026-11-13] 重算单飞: 见 api_scan_edge 同段注释。锁内二次查缓存,
+    #   只有真正需要重算的请求执行 trading_day_view; TTL 与响应结构一字未动。
+    with _TODAY_RECOMPUTE_LOCK:
+        _hit = _today_cache_lookup(period, order)
+        if _hit is not None:
+            return jsonify(_hit)
+        _t0_today = time.time()
+        auto = auto_monitor_state()
+        # 2026-09-24 用户需求: 系统无未到期天勤账号 -> 不给看监控数据(列表置空, 前端有提示条)
+        if auto.get("no_valid_account"):
+            empty = {"ok": True, "period": period or "day", "long": [], "short": [],
+                     "stats": {"long_count": 0, "short_count": 0}, "no_valid_account": True}
+            if period:
+                return _today_json({"ok": True, "period": period, "result": empty, "auto": auto}, period, order)
+            return _today_json({"ok": True, "results": {}, "auto": auto}, period, order)
+        # [2026-10-09] 周期并集随载荷下发, 前端头部"覆盖 N 周期"直接用, 避免二次读库
+        allowed = _allowed_periods_or_none()
+        if allowed is not None:
+            auto["periods_allowed"] = list(allowed)
+        if period:
+            if allowed is not None and period not in set(allowed):
+                return _today_json({"ok": True, "period": period,
+                                    "result": {"long": [], "short": [],
+                                               "stats": {"long_count": 0, "short_count": 0}},
+                                    "auto": auto}, period, order)
+            res = mon.trading_day_view(period, order=order)
+            _attach_day_ind(res)
+            _attach_live_change(res)
             try:
                 from services import cross_trace as _ct
-                _ct.get_logger().info("TODAY API hit period=%s order=%s age=%.2fs",
-                                      period, order, now - hit[0])
+                _ct.get_logger().info("TODAY API fresh period=%s order=%s compute=%.2fs",
+                                      period, order, time.time() - _t0_today)
             except Exception:
                 pass
-            return jsonify(hit[1])
-    except Exception:
-        pass
-    _t0_today = time.time()
-    auto = auto_monitor_state()
-    # 2026-09-24 用户需求: 系统无未到期天勤账号 -> 不给看监控数据(列表置空, 前端有提示条)
-    if auto.get("no_valid_account"):
-        empty = {"ok": True, "period": period or "day", "long": [], "short": [],
-                 "stats": {"long_count": 0, "short_count": 0}, "no_valid_account": True}
-        if period:
-            return _today_json({"ok": True, "period": period, "result": empty, "auto": auto}, period, order)
-        return _today_json({"ok": True, "results": {}, "auto": auto}, period, order)
-    # [2026-10-09] 周期并集随载荷下发, 前端头部"覆盖 N 周期"直接用, 避免二次读库
-    allowed = _allowed_periods_or_none()
-    if allowed is not None:
-        auto["periods_allowed"] = list(allowed)
-    if period:
-        if allowed is not None and period not in set(allowed):
             return _today_json({"ok": True, "period": period,
-                                "result": {"long": [], "short": [],
-                                           "stats": {"long_count": 0, "short_count": 0}},
+                                "result": res,
                                 "auto": auto}, period, order)
-        res = mon.trading_day_view(period, order=order)
-        _attach_day_ind(res)
+        results = _filter_periods_payload(mon.trading_day_view(order=order), allowed)
+        _attach_day_ind(results)
+        _attach_live_change(results)
         try:
             from services import cross_trace as _ct
             _ct.get_logger().info("TODAY API fresh period=%s order=%s compute=%.2fs",
                                   period, order, time.time() - _t0_today)
         except Exception:
             pass
-        return _today_json({"ok": True, "period": period,
-                            "result": res,
-                            "auto": auto}, period, order)
-    results = _filter_periods_payload(mon.trading_day_view(order=order), allowed)
-    _attach_day_ind(results)
-    try:
-        from services import cross_trace as _ct
-        _ct.get_logger().info("TODAY API fresh period=%s order=%s compute=%.2fs",
-                              period, order, time.time() - _t0_today)
-    except Exception:
-        pass
-    return _today_json({"ok": True, "results": results, "auto": auto}, period, order)
+        return _today_json({"ok": True, "results": results, "auto": auto}, period, order)
 
 
 def _today_json(payload, period, order):
@@ -6139,6 +6984,21 @@ def api_scan_template_save():
         return jsonify(result)
     except Exception as e:
         return jsonify({"ok": False, "error": f"保存失败: {e}"}), 500
+
+
+def api_col_visible():
+    """[2026-11-20] 监控实时主表列显示配置: GET 读取, POST 保存(按账号隔离)。"""
+    try:
+        from services import col_visible as _cv
+        owner = _cv.current_owner()
+        if request.method == "POST":
+            data = request.get_json(force=True, silent=True) or {}
+            keys = data.get("cols") if isinstance(data, dict) else None
+            _cv.save_visible(owner, "monitor", keys or [])
+            return jsonify({"ok": True, "cols": _cv.load_visible(owner, "monitor"), "owner": owner})
+        return jsonify({"ok": True, "cols": _cv.load_visible(owner, "monitor"), "owner": owner})
+    except Exception as e:
+        return jsonify({"ok": False, "cols": [], "error": str(e)}), 500
 
 
 def api_kline_settings():
@@ -6365,7 +7225,9 @@ def scan_settings_page():
     模板按 (priority DESC, create_time DESC) 排序，即“级别高的、后创建的放前面”。
     悬浮面板只显示模板名，指标/周期设置在面板内折叠；完整编辑在此页完成。
     """
-    _porder = ["1m", "5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]
+    # [2026-11-26 用户裁定] 去掉 1分钟: 后台 AUTO_MONITOR_PERIODS 早已不含 1m,
+    #   界面再留勾选项只会让人以为监控 1m; 两处(悬浮面板/模板设置页)同步移除。
+    _porder = ["5m", "15m", "30m", "60m", "day", "week", "month", "quarter"]
     _pchecks = ""
     for _pk in _porder:
         _pc = PERIODS.get(_pk)
@@ -6613,9 +7475,64 @@ def scan_settings_page():
                '<option value="match"'+((tmode==='match')?' selected':'')+'>方向匹配</option>'+
              '</select>';
         }
-        if(r.type!=='macd_cross' && r.params && r.params.threshold!=null) h+='<label>阈值</label><input type="number" step="1" data-key="threshold" value="'+r.params.threshold+'">';
-        if(r.params && r.params.recent_bars!=null) h+='<label>近N根</label><input type="number" data-key="recent_bars" value="'+r.params.recent_bars+'">';
-        if(r.params && r.params.n!=null) h+='<label>周期</label><input type="number" data-key="n" value="'+r.params.n+'">';
+        if(r.type==='ma_cross'){
+          var ipm=r.indicator_params||{};
+          var maF=(ipm.fast!=null)?ipm.fast:5;
+          var maS=(ipm.slow!=null)?ipm.slow:10;
+          var mth=(r.params.threshold!=null)?r.params.threshold:'';
+          var mtmn=(r.params.trend_ma_n!=null)?r.params.trend_ma_n:60;
+          var mtlkb=(r.params.trend_lookback!=null)?r.params.trend_lookback:30;
+          var mtmode=(r.params.trend_mode!=null)?r.params.trend_mode:'match';
+          h+='<span style="color:#854f0b;font-size:12px">[仅日线]</span>';
+          h+='<label title="MA快线周期(默认5)">快线</label><input type="number" data-key="indicator_fast" value="'+maF+'" style="width:42px">';
+          h+='<label title="MA慢线周期(默认10)">慢线</label><input type="number" data-key="indicator_slow" value="'+maS+'" style="width:42px">';
+          h+='<label title="防缠绕阈值(%): 交叉处两线间距百分比须≥该值才算有效交叉; 留空/0=不过滤。默认0.3, 平底启动首金叉间距天然偏小, 过严会漏底部信号">防缠绕%</label><input type="number" step="0.1" data-key="threshold" value="'+mth+'" placeholder="0=全部">';
+          h+='<label title="趋势判定均线周期(慢速, 默认60)">趋势均线</label><input type="number" data-key="trend_ma_n" value="'+mtmn+'" style="width:42px">';
+          h+='<label title="趋势判定窗口根数(默认30)">趋势窗口</label><input type="number" data-key="trend_lookback" value="'+mtlkb+'" style="width:42px">';
+          h+='<select data-key="trend_mode" title="方向匹配=上穿+上升算金叉/下穿+下降算死叉(默认); 趋势驱动=上升中任一交叉算金叉">'+
+               '<option value="match"'+((mtmode==='match')?' selected':'')+'>方向匹配</option>'+
+               '<option value="trend"'+((mtmode==='trend')?' selected':'')+'>趋势驱动</option>'+
+             '</select>';
+        }
+        if(r.type==='kdj_cross'){
+          var ipk=r.indicator_params||{};
+          var kn=(ipk.n!=null)?ipk.n:9;
+          var km1=(ipk.m1!=null)?ipk.m1:3;
+          var km2=(ipk.m2!=null)?ipk.m2:3;
+          var kz=(r.params.zero_line!=null)?r.params.zero_line:'50';
+          var kth=(r.params.threshold!=null)?r.params.threshold:'';
+          var kop=(r.params.op!=null)?r.params.op:'gt';
+          var ktmn=(r.params.trend_ma_n!=null)?r.params.trend_ma_n:60;
+          var ktlkb=(r.params.trend_lookback!=null)?r.params.trend_lookback:30;
+          var ktmode=(r.params.trend_mode!=null)?r.params.trend_mode:'match';
+          h+='<label title="KDJ的RSV周期(默认9)">N</label><input type="number" data-key="indicator_n" value="'+kn+'" style="width:42px">';
+          h+='<label title="K平滑系数(默认3)">K值</label><input type="number" data-key="indicator_m1" value="'+km1+'" style="width:42px">';
+          h+='<label title="D平滑系数(默认3)">D值</label><input type="number" data-key="indicator_m2" value="'+km2+'" style="width:42px">';
+          h+='<label title="零线(KDJ中轴, 默认50)">零线</label><input type="number" step="1" data-key="zero_line" value="'+kz+'" placeholder="50">';
+          h+='<select data-key="op" title="比较算子">'+
+               '<option value="gt"'+((kop==='gt')?' selected':'')+'>大于 &gt;</option>'+
+               '<option value="ge"'+((kop==='ge')?' selected':'')+'>≥ 大于等于</option>'+
+               '<option value="lt"'+((kop==='lt')?' selected':'')+'>小于 &lt;</option>'+
+               '<option value="le"'+((kop==='le')?' selected':'')+'>≤ 小于等于</option>'+
+             '</select>';
+          h+='<label title="比较阈值: 对 (K-零线) 做该比较; 留空=不过滤(报全部交叉, 默认)">阈值</label><input type="number" step="1" data-key="threshold" value="'+kth+'" placeholder="留空=全部">';
+          h+='<label title="趋势判定均线周期(慢速, 默认60)">趋势均线</label><input type="number" data-key="trend_ma_n" value="'+ktmn+'" style="width:42px">';
+          h+='<label title="趋势判定窗口根数(默认30)">趋势窗口</label><input type="number" data-key="trend_lookback" value="'+ktlkb+'" style="width:42px">';
+          h+='<select data-key="trend_mode" title="方向匹配=上穿+上升算金叉/下穿+下降算死叉(默认); 趋势驱动=上升中任一交叉算金叉">'+
+               '<option value="match"'+((ktmode==='match')?' selected':'')+'>方向匹配</option>'+
+               '<option value="trend"'+((ktmode==='trend')?' selected':'')+'>趋势驱动</option>'+
+             '</select>';
+        }
+        if(r.type==='boll'){
+          var ipb=r.indicator_params||{};
+          var bn=(ipb.n!=null)?ipb.n:20, bp=(ipb.p!=null)?ipb.p:20, bk=(ipb.k!=null)?ipb.k:2;
+          h+='<label title="BOLL统计周期N(默认20)">N</label><input type="number" data-key="indicator_n" value="'+bn+'" style="width:42px">';
+          h+='<label title="BOLL中轨均线周期P(默认20; 0=同N)">P</label><input type="number" data-key="indicator_p" value="'+bp+'" style="width:42px">';
+          h+='<label title="BOLL标准差倍数M(默认2)">M</label><input type="number" step="0.1" data-key="indicator_k" value="'+bk+'" style="width:42px">';
+        }
+        if(r.type!=='macd_cross' && r.type!=='ma_cross' && r.type!=='kdj_cross' && r.type!=='boll' && r.params && r.params.threshold!=null) h+='<label>阈值</label><input type="number" step="1" data-key="threshold" value="'+r.params.threshold+'">';
+        if(r.type!=='boll' && r.params && r.params.recent_bars!=null) h+='<label>近N根</label><input type="number" data-key="recent_bars" value="'+r.params.recent_bars+'">';
+        if(r.type!=='boll' && r.params && r.params.n!=null) h+='<label>周期</label><input type="number" data-key="n" value="'+r.params.n+'">';
         h+='</span></div>';
       });
       var box=document.getElementById('fkScanRules');
@@ -6956,6 +7873,8 @@ def scan_history_page():
     type_opts = '<option value="">全部类型</option>'
     for t, n in (
         ("macd_golden", "MACD金叉"), ("macd_death", "MACD死叉"),
+        ("ma_golden", "MA5/10金叉"), ("ma_death", "MA5/10死叉"),
+        ("kdj_golden", "KDJ金叉"), ("kdj_death", "KDJ死叉"),
         ("top_divergence", "顶背离"), ("bottom_divergence", "底背离"),
         ("rsi_oversold", "RSI超卖"), ("rsi_overbought", "RSI超买"),
         ("kdj_oversold", "KDJ超卖"), ("kdj_overbought", "KDJ超买"),
@@ -7074,8 +7993,10 @@ def scan_history_page():
           var changeHtml='—', pctHtml='—';
           if(chgVal!=null&&!isNaN(chgVal)){ var sg=chgVal>0?'+':''; changeHtml=sg+Number(chgVal).toFixed(2); }
           if(pctVal!=null&&!isNaN(pctVal)){ var sg=pctVal>0?'+':''; pctHtml=sg+Number(pctVal).toFixed(2)+'%'; }
-          var clsDir=(r.side||'')==='short'?'down':'up';
-          html+='<tr><td>'+(r.scan_time||'-')+'</td><td>'+(r.period||'-')+'</td><td>'+(r.display_name||r.real_symbol||r.symbol)+'<br><span style="color:#94a3b8;font-size:11px">'+(r.real_symbol||r.symbol)+'</span></td><td class="fk-hist-side '+(r.side||'')+'">'+(r.side==='long'?'多头':'空头')+'</td><td>'+(r.rule_name||r.signal_type)+'</td><td>'+timeHtml+'</td><td>'+priceHtml+'</td><td class="fk-hist-change '+clsDir+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td><td>'+fkMaTags(closeVal, sig.ma60, sig.ma20)+'</td></tr>';
+          // [2026-11-19 用户需求] 涨跌幅按实际涨跌正负着色(涨红跌绿), 不按多空方向。
+          var _chg = (pctVal!=null&&!isNaN(pctVal))?pctVal:((chgVal!=null&&!isNaN(chgVal))?chgVal:null);
+          var chgCls = (_chg==null)?'':(_chg>0?'up':(_chg<0?'down':''));
+          html+='<tr><td>'+(r.scan_time||'-')+'</td><td>'+(r.period||'-')+'</td><td>'+(r.display_name||r.real_symbol||r.symbol)+'<br><span style="color:#94a3b8;font-size:11px">'+(r.real_symbol||r.symbol)+'</span></td><td class="fk-hist-side '+(r.side||'')+'">'+(r.side==='long'?'多头':'空头')+'</td><td>'+(r.rule_name||r.signal_type)+'</td><td>'+timeHtml+'</td><td>'+priceHtml+'</td><td class="fk-hist-change '+chgCls+'"><div class="pct">'+pctHtml+'</div><div class="pts">('+changeHtml+')</div></td><td>'+fkMaTags(closeVal, sig.ma60, sig.ma20)+'</td></tr>';
         });
         html+='</tbody></table>';
         document.getElementById('hTableWrap').innerHTML=html;
@@ -7247,7 +8168,11 @@ def _macd_state_rows(period):
 
 def api_macd_state():
     """[2026-11-03] 监控面板「叉型查询」: 当前处于金叉/死叉状态的品种列表。
-    参数 period=默认空(全部周期, 2026-11-04 用户需求)/1m/5m/.../quarter, state=all|golden|death(前端也自过滤)。"""
+    参数 period=默认空(全部周期, 2026-11-04 用户需求)/1m/5m/.../quarter, state=all|golden|death(前端也自过滤)。
+
+    [2026-11-10] 页面「叉型查询」浮窗已改为纯本地过滤 FK_SCAN.agg, 不再调用本接口
+    (9 周期串行 SQL 在 GIL 风暴下要 9~15s)。接口保留供外部调用/需要回滚口径时使用,
+    前端不调用即不产生任何查询开销。"""
     period = (request.args.get("period") or "").strip()
     state = (request.args.get("state") or "all").strip()
     if period:
@@ -7303,6 +8228,7 @@ def register_routes(app, slots, default_key, get_slot=None, create_slot=None):
     app.add_url_rule("/futureskline/api/scan", view_func=api_scan_data, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/templates", view_func=api_scan_templates, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/template/save", view_func=api_scan_template_save, methods=["GET", "POST"], strict_slashes=False)
+    app.add_url_rule("/futureskline/api/cols/visible", view_func=api_col_visible, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/kline/settings", view_func=api_kline_settings, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/kline/settings/reset", view_func=api_kline_settings_reset, methods=["GET", "POST"], strict_slashes=False)
     app.add_url_rule("/futureskline/api/scan/template/load/<int:tid>", view_func=api_scan_template_load, methods=["GET"], strict_slashes=False)

@@ -11,6 +11,15 @@
 import numpy as np
 import pandas as pd
 
+# ===== KDJ 平滑口径 (2026-11-18 用户裁定: 对齐天勤客户端图形界面) =====
+# 天勤【客户端】虽标注 KDJ(9,3,3), 实际 K/D 平滑用系数 1/2 (即 EMA3, alpha=2/(3+1));
+# 天勤【官方 Python 库 tqsdk.ta.KDJ】与通达信/文华用 SMA(X,3,1) 系数 1/3。
+# 用户看盘以客户端为准, 且监控/短量化/技术分析图要与客户端同口径, 故全局默认切 EMA3。
+# 实证(ru2701 5m 2026-11-18 09:05): EMA3 -> K=69.36 D=66.80 J=74.48 (与客户端截图 dist=0.00,
+# 金叉落在 09:05); SMA(3,1) -> K=68.74 D=69.05 (金叉推后到 09:10)。
+# 回退: KDJ_SMOOTH="sma" 恢复通达信/天勤官方库口径(系数 1/m)。
+KDJ_SMOOTH = "ema"
+
 
 def to_list(s):
     """Series -> list, NaN/inf -> None, 保留 4 位小数。"""
@@ -81,13 +90,17 @@ def rsi(close, n=14):
 
 
 def kdj(high, low, close, n=9, m1=3, m2=3):
-    """标准 KDJ: K=SMA(RSV,m1,1) 初值50, D=SMA(K,m2,1) 初值50, J=3K-2D。
+    """KDJ: 初值50, J=3K-2D; K/D 平滑系数由全局 KDJ_SMOOTH 决定(见文件头注释)。
 
     ⚠️ 2026-09-15 修: 旧实现把递推系数写死成 2/3、1/3, 形参 m1/m2 收了但**从不使用** ——
-    用户把 (9,3,3) 改成 (9,5,5) 时结果静默不变。现改为真正按 m1/m2 递推:
-        K[i] = (m1-1)/m1 * K[i-1] + 1/m1 * RSV[i]
-        D[i] = (m2-1)/m2 * D[i-1] + 1/m2 * K[i]
-    m1=m2=3 时退化为原式, 逐值完全一致(已回归验证)。
+    用户把 (9,3,3) 改成 (9,5,5) 时结果静默不变。现改为真正按 m1/m2 递推。
+
+    ⚠️ 2026-11-18 口径切换(用户裁定, 对齐天勤客户端图形界面):
+        KDJ_SMOOTH="ema"(默认): alpha = 2/(m+1), m1=m2=3 -> 系数 1/2 (EMA3)
+            K[i] = (1-a1)*K[i-1] + a1*RSV[i],  a1 = 2/(m1+1)
+            D[i] = (1-a2)*D[i-1] + a2*K[i],    a2 = 2/(m2+1)
+        KDJ_SMOOTH="sma"(旧口径, 通达信/天勤官方库): alpha = 1/m, m1=m2=3 -> 1/3
+    改 m1/m2 仍真正生效(与 09-15 修一致)。
     """
     h = pd.Series(high, dtype="float64")
     l = pd.Series(low, dtype="float64")
@@ -103,8 +116,14 @@ def kdj(high, low, close, n=9, m1=3, m2=3):
         return [], [], []
     k = np.full(size, 50.0)
     d = np.full(size, 50.0)
-    a1 = 1.0 / (float(m1) if m1 else 3.0)
-    a2 = 1.0 / (float(m2) if m2 else 3.0)
+    # KDJ_SMOOTH="ema"(默认, 对齐天勤客户端): alpha = 2/(m+1), m=3 -> 1/2。
+    # KDJ_SMOOTH="sma"(通达信/天勤官方库): alpha = 1/m, m=3 -> 1/3。
+    if KDJ_SMOOTH == "ema":
+        a1 = 2.0 / (float(m1) + 1.0) if m1 else 0.5
+        a2 = 2.0 / (float(m2) + 1.0) if m2 else 0.5
+    else:
+        a1 = 1.0 / (float(m1) if m1 else 3.0)
+        a2 = 1.0 / (float(m2) if m2 else 3.0)
     for i in range(1, size):
         k[i] = (1.0 - a1) * k[i - 1] + a1 * arr[i]
         d[i] = (1.0 - a2) * d[i - 1] + a2 * k[i]

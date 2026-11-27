@@ -125,8 +125,13 @@ def _fetch_raw_sina(code, n):
     out = []
     for it in (arr or []):
         try:
+            # 🔴 2026-11-24 单位对齐: 新浪该接口 volume 是【股数】, 腾讯 qfqday/mkline 与天勤
+            #   都是【手数】(1手=100股)。原样透出会让技术分析"成交量"行显示成金额级的天文数字
+            #   (上证指数 51,219,271,400 = 512亿股 = 512,192,714 手, 与东财手数逐值一致)。
+            #   在此统一 /100 归一到手数, 腾讯端点恢复时无需再改上层。
+            vol_shares = float(it.get("volume") or 0)
             out.append([str(it.get("day")), float(it.get("open")), float(it.get("close")),
-                        float(it.get("high")), float(it.get("low")), float(it.get("volume") or 0)])
+                        float(it.get("high")), float(it.get("low")), vol_shares / 100.0])
         except Exception:
             continue
     return out
@@ -204,20 +209,32 @@ _QT_LOCK = threading.Lock()
 
 
 def _parse_qt(text, code):
-    """解析 v_sh000001="1~名称~代码~现价~昨收~今开~..." 取 [现价, 昨收]; 失败返回 (None, None)。"""
+    """解析 v_sh000001="1~名称~代码~现价~昨收~今开~成交量(手)~..." 取 [现价, 昨收, 当日累计成交量(手)]。
+
+    2026-11-24 扩展: 第三项 f[6] = 当日累计成交量(手), 供技术分析做【当前柱实时量】差分
+    (实测与当日全部分钟K线柱 volume 之和逐值相等, 见 tmp/verify_vol_realtime_1124.py)。
+    失败返回 (None, None, None); 老调用方 fetch_quote 仍只取前两项, 口径不变。
+    """
     import re
     m = re.search(r'v_%s="([^"]*)"' % re.escape(code), text or "")
     if not m:
-        return None, None
+        return None, None, None
     f = m.group(1).split("~")
     try:
         last = float(f[3])
         prev = float(f[4])
     except (IndexError, ValueError):
-        return None, None
+        return None, None, None
     if last <= 0 or prev <= 0:
-        return None, None
-    return last, prev
+        return None, None, None
+    vol = None
+    try:
+        vol = float(f[6])          # 当日累计成交量(手); 指数同为手数
+        if vol < 0:
+            vol = None
+    except (IndexError, ValueError, TypeError):
+        pass
+    return last, prev, vol
 
 
 def fetch_quote(symbol, blocking=True):
@@ -241,13 +258,13 @@ def fetch_quote(symbol, blocking=True):
     if hit is not None:
         age = time.time() - hit[0]
         if age < _QT_TTL:
-            return hit[1]
+            return hit[1][:2]
         if not blocking:
             _qt_refresh_bg(code)
-            return hit[1]              # 非阻塞: 立即返旧值, 后台刷新
+            return hit[1][:2]          # 非阻塞: 立即返旧值, 后台刷新
         if age < _QT_MAX_STALE:
             _qt_refresh_bg(code)
-            return hit[1]              # blocking 软过期: 返旧值+后台刷新
+            return hit[1][:2]          # blocking 软过期: 返旧值+后台刷新
         # blocking 硬过期: fall through 同步取最新(不触发 bg, 避免与同步重复)
     elif not blocking:
         # 非阻塞且无缓存: 后台拉取, 本拍返空(下一拍 500ms 后即有值)
@@ -259,15 +276,34 @@ def fetch_quote(symbol, blocking=True):
     except Exception:
         with _QT_LOCK:
             h = _QT_CACHE.get(code)
-        return h[1] if h else (None, None)
-    last, prev = _parse_qt(raw, code)
+        return h[1][:2] if h else (None, None)
+    last, prev, vol = _parse_qt(raw, code)
     if last is None:
         with _QT_LOCK:
             h = _QT_CACHE.get(code)
-        return h[1] if h else (None, None)
+        return h[1][:2] if h else (None, None)
     with _QT_LOCK:
-        _QT_CACHE[code] = (time.time(), (last, prev))
+        _QT_CACHE[code] = (time.time(), (last, prev, vol))
     return last, prev
+
+
+def fetch_cum_volume(symbol):
+    """当日累计成交量(手) — 非阻塞读报价缓存, 供技术分析做当前柱实时量差分。
+
+    与 fetch_quote 共用同一个 qt 缓存/刷新线程, 零额外 HTTP。实测该值与当日全部分钟
+    K 线柱 volume 之和逐值相等(315,553,793 手), 故 当前柱实时量 = cum - 当日完整柱合计。
+    """
+    code = to_tx_code(symbol)
+    if not code:
+        return None
+    with _QT_LOCK:
+        hit = _QT_CACHE.get(code)
+    if hit is None:
+        _qt_refresh_bg(code)
+        return None
+    if time.time() - hit[0] > 2.0:      # 报价 TTL 0.5s, 略旧就触发后台刷新, 本拍仍先返旧值
+        _qt_refresh_bg(code)
+    return hit[1][2] if len(hit[1]) > 2 else None
 
 
 _QT_MAX_STALE = 0.6  # 必须小于轮询间隔; 保证 1s 轮询每次都同步取最新腾讯快照(网络仅 ~10ms, 无阻塞)
@@ -284,10 +320,10 @@ def _qt_refresh_bg(code):
     def _work():
         try:
             raw = _get(_QT_URL + code)
-            last, prev = _parse_qt(raw, code)
+            last, prev, vol = _parse_qt(raw, code)
             if last is not None:
                 with _QT_LOCK:
-                    _QT_CACHE[code] = (time.time(), (last, prev))
+                    _QT_CACHE[code] = (time.time(), (last, prev, vol))
         except Exception:
             pass
         finally:
@@ -328,8 +364,11 @@ def fetch_quotes_batch(symbols):
         except Exception:
             continue
         for c in chunk:
-            last, prev = _parse_qt(raw, c)
+            last, prev, vol = _parse_qt(raw, c)
             out[code_map[c]] = {"last": last, "pre_close": prev}
+            if last is not None:
+                with _QT_LOCK:
+                    _QT_CACHE[c] = (time.time(), (last, prev, vol))
         if i + _QT_BATCH_SIZE < len(codes):
             time.sleep(_QT_BATCH_GAP)
     return out

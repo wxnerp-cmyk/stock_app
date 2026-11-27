@@ -53,3 +53,23 @@ sa.json
 rc.json
 st.json
 *.json.local
+rc2.json
+rc3.json
+rc5.json
+.secret_key
+config.ini
+
+# 调试脚本 / 截图 / 原型（不入库，含明文数据库凭据风险）
+tmp/
+probe_*.py
+pick_tq_account.py
+sync_options_daily.py
+page_check.*
+proto_*.html
+single_*.html
+sk*.html
+*.png
+.svn/
+_debug_bak/
+_chkout/
+nul

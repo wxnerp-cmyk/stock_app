@@ -42,6 +42,9 @@ class MarketDataService:
                 data = {
                     "symbol": symbol,
                     "name": quote.instrument_name if hasattr(quote, 'instrument_name') else symbol,
+                    # [2026-11-19] 主连(KQ.m@)自带的当前主力合约码, 如 SHFE.br2701 / CZCE.SH701。
+                    # 供短线量化"对应合约码"显示真主力(替代旧"最近行权日期权标的"), 非主连合约为空。
+                    "underlying_symbol": (getattr(quote, 'underlying_symbol', None) or "") if hasattr(quote, 'underlying_symbol') else "",
                     "last_price": self._safe_float(quote.last_price),
                     "open": self._safe_float(quote.open),
                     "high": self._safe_float(quote.highest),

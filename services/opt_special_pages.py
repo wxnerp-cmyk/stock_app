@@ -315,6 +315,25 @@ def _list_option_products():
     return rows
 
 
+def list_option_expiry_pairs():
+    """[2026-11-10] {prod_key: [(underlying, exercise_iso), ...]} —— 每个品种【全部未到期】
+    月份，按行权日升序。给「30 天固定期限平值隐波」挑近月/次月两档用；
+    与 _list_option_products() 共用 list_option_product_tree()，不新增 DB 查询口径。
+    """
+    out = {}
+    try:
+        tree = futures_db.list_option_product_tree()
+    except Exception as e:
+        print(f'[期权产品列表] 月份清单查询失败: {e}')
+        return out
+    for ex, ex_name, prods in tree:
+        for pk, pname, items in prods:
+            if not items:
+                continue
+            out[pk] = [(u, ed) for u, ed in sorted(items, key=lambda x: x[1])]
+    return out
+
+
 _OPT_SPECIAL_STYLE = '''<style>
 :root{--bg:#06080f;--surface:#0b1120;--surface2:#141c2e;--border:#222d42;--text:#e8eef7;--muted:#8595ac;--accent:#2dd4ff;--violet:#a855f7;--up:#ff4d4f;--down:#19c37d;--gold:#f7b500}
 html,body{margin:0;font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:var(--bg);color:var(--text);font-size:14px}

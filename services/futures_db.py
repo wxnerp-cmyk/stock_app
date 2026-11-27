@@ -464,17 +464,30 @@ def query_option_chain(underlying, exercise_date=None):
     参数 exercise_date: 可选, 形如 '2026-09-23'。若指定, 仅返回该行权日的合约;
                      若为 None, 返回所有行权日的合约(按 strike 聚合, 同一 strike 可能
                      来自不同行权日, 此时 strikes 列表中 call/put 仅取最早行权日)。
+    [2026-11-18 污染修复] 未指定 exercise_date 时默认排除"行权日早于今天"的合约:
+      1) 组合合约(郑商所 MSC/大商所 -MS- 等)属过期系列却挂在现月份 underlying 下,
+         "同 strike 取最早行权日"会让它压过真单腿合约, IV/费率反解出崩值(菜油 0.7% 事故);
+      2) ETF 期权(上交所/深交所 8 位期权号)各月份共用同一 underlying, 已过期月份同样
+         会遮蔽当前月份。两类都靠本过滤排除; 需要历史链的调用方请显式传 exercise_date。
     无数据返回 None
     """
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT symbol, exchange_name, option_class, strike_price, contract_month, exercise_date
-                FROM t_option_expiry
-                WHERE underlying = %s
-                ORDER BY strike_price, option_class, exercise_date
-            """, (underlying,))
+            if exercise_date:
+                cur.execute("""
+                    SELECT symbol, exchange_name, option_class, strike_price, contract_month, exercise_date
+                    FROM t_option_expiry
+                    WHERE underlying = %s
+                    ORDER BY strike_price, option_class, exercise_date
+                """, (underlying,))
+            else:
+                cur.execute("""
+                    SELECT symbol, exchange_name, option_class, strike_price, contract_month, exercise_date
+                    FROM t_option_expiry
+                    WHERE underlying = %s AND exercise_date >= CURDATE()
+                    ORDER BY strike_price, option_class, exercise_date
+                """, (underlying,))
             rows = cur.fetchall()
     finally:
         conn.close()
@@ -683,41 +696,64 @@ def get_option_expiry_days_map():
 _IV_HIST_TABLE_READY = False
 
 
-def ensure_iv_hist_table():
-    """幂等建表 t_option_iv_hist; 模块级标记避免每轮 DDL。"""
+_IV_HIST_TABLES = ('t_option_iv_hist', 't_option_iv_hist_30d')
+# [2026-11-12 strict 模式] 按竞品定义, 历史序列改用 30d 影子表; 两表分别记录建表状态。
+_IV_HIST_TABLE_READY_SET = set()
+
+
+def _check_iv_hist_table(table):
+    """表名白名单: 只由本模块常量传入, 杜绝拼接注入。"""
+    if table not in _IV_HIST_TABLES:
+        raise ValueError('invalid iv hist table: %s' % table)
+    return table
+
+
+def ensure_iv_hist_table(table='t_option_iv_hist'):
+    """幂等建 IV 历史表(主表 / 30d 影子表); 每表只 DDL 一次。"""
     global _IV_HIST_TABLE_READY
-    if _IV_HIST_TABLE_READY:
+    table = _check_iv_hist_table(table)
+    if table in _IV_HIST_TABLE_READY_SET:
+        return
+    if table == 't_option_iv_hist' and _IV_HIST_TABLE_READY:
+        _IV_HIST_TABLE_READY_SET.add(table)
         return
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "CREATE TABLE IF NOT EXISTS t_option_iv_hist ("
+                "CREATE TABLE IF NOT EXISTS %s ("
                 " id BIGINT AUTO_INCREMENT PRIMARY KEY,"
                 " prefix VARCHAR(16) NOT NULL COMMENT '品种前缀 如 DCE.m',"
                 " day DATE NOT NULL,"
                 " iv DOUBLE NOT NULL COMMENT '平值ATM隐波(小数, CALL/PUT平均)',"
                 " update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,"
                 " UNIQUE KEY uk_prefix_day (prefix, day)"
-                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" % table
             )
         conn.commit()
-        _IV_HIST_TABLE_READY = True
+        _IV_HIST_TABLE_READY_SET.add(table)
+        if table == 't_option_iv_hist':
+            _IV_HIST_TABLE_READY = True
     finally:
         conn.close()
 
 
-def upsert_iv_hist(items):
-    """批量写入当日平值 IV: items=[(prefix, 'YYYY-MM-DD', iv), ...]; 同 prefix+day 覆盖。"""
+def upsert_iv_hist(items, table='t_option_iv_hist'):
+    """批量写入当日平值 IV: items=[(prefix, 'YYYY-MM-DD', iv), ...]; 同 prefix+day 覆盖。
+
+    [2026-11-12] table 可选 t_option_iv_hist_30d: strict 模式按竞品定义把「每日一个
+    30 天固定期限收盘观测」追加进影子表, 主表(legacy 前月序列)保持不动, 便于一键回退。
+    """
     if not items:
         return
-    ensure_iv_hist_table()
+    table = _check_iv_hist_table(table)
+    ensure_iv_hist_table(table)
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO t_option_iv_hist (prefix, day, iv) VALUES (%s, %s, %s) "
-                "ON DUPLICATE KEY UPDATE iv=VALUES(iv)",
+                "INSERT INTO %s (prefix, day, iv) VALUES (%%s, %%s, %%s) "
+                "ON DUPLICATE KEY UPDATE iv=VALUES(iv)" % table,
                 items,
             )
         conn.commit()
@@ -758,6 +794,70 @@ def get_iv_hist_series():
     with _IV_SERIES_LOCK:
         _IV_SERIES_CACHE.update({'ts': now, 'data': out})
     return out
+
+
+# ===================== IVP 口径模式开关（2026-11-10） =====================
+# legacy = 现值/历史都用「最临到期前月 + 最新成交价」（上线既有口径）
+# 30d    = 现值/历史都用「近月+次月按剩余天数插值到 30 天 + 买卖中间价」（对齐竞品
+#          「平值隐波(1个月滚动窗口)」）。由盘后全量回填脚本在成功后写入，
+#          未回填完成前 app 保持 legacy，避免现值与历史混期限；删掉该行即回滚。
+_IVP_META_READY = False
+
+
+def ensure_ivp_meta_table():
+    global _IVP_META_READY
+    if _IVP_META_READY:
+        return
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS t_ivp_meta ("
+                " k VARCHAR(32) NOT NULL PRIMARY KEY,"
+                " v VARCHAR(64) NOT NULL,"
+                " update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            )
+        conn.commit()
+        _IVP_META_READY = True
+    finally:
+        conn.close()
+
+
+def get_ivp_mode():
+    """返回 'legacy' / '30d' / 'strict'。表不存在或读取失败一律回落 legacy（安全侧）。
+
+    strict = 严格按竞品「平值隐波(1个月滚动窗口)的现值处于过去一年历史数据中的
+    百分位」定义: 分母读 30d 影子表, 分子用同口径实时值, 无样本门槛。
+    """
+    try:
+        ensure_ivp_meta_table()
+        conn = get_connection()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT v FROM t_ivp_meta WHERE k='ivp_mode'")
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        return (row[0] if row and row[0] in ('legacy', '30d', 'strict') else 'legacy')
+    except Exception:
+        return 'legacy'
+
+
+def set_ivp_mode(mode):
+    """只允许 legacy / 30d / strict；由回填脚本调用，失败向上抛以便脚本不误切模式。"""
+    if mode not in ('legacy', '30d', 'strict'):
+        raise ValueError('invalid ivp mode: %s' % mode)
+    ensure_ivp_meta_table()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO t_ivp_meta (k, v) VALUES ('ivp_mode', %s) "
+                "ON DUPLICATE KEY UPDATE v=VALUES(v)", (mode,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def get_exchange_default_underlying(exchange):
@@ -888,6 +988,9 @@ PROD_NAME.update({
     #   官方名取自 t_futures_expiry.product_name(剥尾随月份), 胶合板用官方全称(非"胶板"简写)。
     "CZCE.JR": "粳稻", "CZCE.RI": "早稻", "CZCE.RS": "菜籽",
     "DCE.bb": "胶合板", "INE.ec": "欧线集运",
+    # 2026-11-19 补: 郑商所葵花籽油期权标的 CZCE.SO(天勤官方名"葵花籽油2705")。
+    #   此前 t_option_expiry 里 CZCE.SO705/SO707 因缺映射显示裸码, t_product_info/t_futures_expiry 均无此品种。
+    "CZCE.SO": "葵花籽油",
 })
 
 # 品种中文名 DB 映射缓存(来自 t_product_info, 覆盖全市场期货/期权品种, 含 PROD_NAME 未列者)
@@ -1427,7 +1530,14 @@ def sync_options_from_tqsdk(months_ahead=12, months_back=12, progress_cb=None, i
     # 收集候选 symbol: 未到期 + 已到期(回溯)。
     # 合约月份无法从代码可靠解析(尤其上交所/深交所 ETF 期权代码是8位期权号),
     # 故先全部收为候选, 真正到期日/合约月份在抓取 quote 后用 last_exercise_datetime 反推。
+    # [2026-11-18 污染修复] 排除组合合约: 天勤 query_quotes(OPTION) 会把组合合约一并返回
+    #   (郑商所 MSC/MSP、大商所 -MS-/-SP- 系列、跨品种 & 等)。组合合约代码里嵌着系列月份,
+    #   能通过下方合约月窗口过滤入库; 入库后其 underlying 指向现月份期货合约, 而
+    #   "同 strike 取最早行权日"会让它压过真单腿合约 -> IV/费率反解出崩值(11-18 菜油事故)。
+    #   单腿链表里永远不该有组合合约, 在候选阶段直接剔除。
+    _COMBO_PAT = re.compile(r"MSC|MSP|-MS|-SP|&")
     seen = set(); candidates = []; cand_by_ex = {}
+    _combo_skipped = 0
     for exp in (False, True):
         try:
             d = api.query_quotes(ins_class="OPTION", expired=exp)
@@ -1436,12 +1546,18 @@ def sync_options_from_tqsdk(months_ahead=12, months_back=12, progress_cb=None, i
             for s in keys:
                 if s in seen:
                     continue
-                seen.add(s); candidates.append(s); added += 1
+                seen.add(s)
+                if _COMBO_PAT.search(s):
+                    _combo_skipped += 1
+                    continue
+                candidates.append(s); added += 1
                 ex = s.split(".")[0] if "." in s else "OTHER"
                 cand_by_ex[ex] = cand_by_ex.get(ex, 0) + 1
             print(f"[同步-期权] query_quotes(expired={exp}): 候选新增 {added} 个")
         except Exception as e:
             print(f"[同步-期权] query_quotes(expired={exp}) 失败: {e}")
+    if _combo_skipped:
+        print(f"[同步-期权] 排除组合合约 {_combo_skipped} 个(MSC/MSP/-MS-/-SP-/&)")
 
     print(f"[同步-期权] 候选按交易所统计: {cand_by_ex}")
 

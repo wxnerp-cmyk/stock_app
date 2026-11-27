@@ -890,6 +890,24 @@ def _ind_from_store(symbol, period, bars):
             if col in ind_df.columns:
                 ser = ind_df[col]
                 ind[key] = [None if pd.isna(v) else float(v) for v in ser.tolist()]
+        # 🔴 [2026-11-18 KDJ 口径切换] 库里的 kdj_k/d/j 是入库时按【旧口径 SMA(3,1) 系数1/3】
+        #   算的, 而全局已切天勤客户端口径 EMA3(系数1/2)。若不覆盖, 会出现
+        #   "K线图/技术分析=新口径, 监控信号=旧口径"的分裂(同一根 bar 金叉落点差一根)。
+        #   这里用当前 bars 按新口径现算 KDJ 覆盖三列, 保证判定侧与图上口径一致。
+        #   注意: 只用 bars(判定窗口)尾部值, KDJ 递推 >50 根即收敛, 窗口远大于此,
+        #   与"全窗口径"的库值在尾部逐位一致(已实测), 不影响其它指标列。
+        if ind:
+            try:
+                from services import indicators as _IND
+                _kk, _kd, _kj = _IND.kdj(list(bars["high"]), list(bars["low"]),
+                                          list(bars["close"]))
+                # ind 序列与 bars 等长同序; 对齐到 ind_df 的 bar_time 顺序
+                _n = len(ind.get(next(iter(ind)), []))
+                if len(_kk) == len(bars) == _n:
+                    ind["kdjK"], ind["kdjD"], ind["kdjJ"] = (
+                        list(_kk), list(_kd), list(_kj))
+            except Exception:
+                pass  # 覆盖失败则保留库值(旧口径), 不影响其它指标判定
         return ind or None
     except Exception:
         return None
@@ -1404,6 +1422,14 @@ def _template_tags(symbol, symbol_rules, symbol_tpl):
     return ids, names
 
 
+def _is_cross_rule_type(t):
+    """交叉类规则(需 recent_bars 窗口放宽的三种): macd_cross / ma_cross / kdj_cross。
+
+    [2026-11-16] ma_cross/kdj_cross 加入 —— 否则补扫逐根回放/取值窗口会因
+    recent_bars=3 扫不到中段 bar, 补扫静默漏信号(2026-10-13 macd 实锤过的同款坑)。"""
+    return str(t or "").startswith("macd_cross") or str(t or "") in ("ma_cross", "kdj_cross")
+
+
 def _rules_for_pinned_bar(rules, n_bars):
     """判定"指定的那一根 bar"时, 把 recent_bars 放宽到覆盖整窗。
 
@@ -1417,7 +1443,7 @@ def _rules_for_pinned_bar(rules, n_bars):
     for r in (rules or []):
         if not isinstance(r, dict):
             continue
-        if str(r.get("type", "")).startswith("macd_cross"):
+        if _is_cross_rule_type(r.get("type")):
             r2 = dict(r)
             p = dict(r2.get("params") or {})
             cur = p.get("recent_bars")
@@ -1448,7 +1474,7 @@ def _rules_for_take_window(rules, take_bars, n_bars):
     for r in (rules or []):
         if not isinstance(r, dict):
             continue
-        if str(r.get("type", "")).startswith("macd_cross"):
+        if _is_cross_rule_type(r.get("type")):
             r2 = dict(r)
             p = dict(r2.get("params") or {})
             try:
@@ -1533,8 +1559,15 @@ def _empty_judge_result(symbol):
     字段与有信号结果保持同构(signals 为空), 让 scan_period_from_store 的
      judged 推进/去重/分组逻辑无需任何特例分支。
     """
+    # [2026-11-19] display_name 中文兜底: 空结果此前直接把裸码当 display_name,
+    #   一旦进入页面即显示原始代码(如 KQ.m@CZCE.SH)。统一走 symbol_display_name。
+    try:
+        from services import futures_db as _fdb
+        _dn = _fdb.symbol_display_name(symbol, symbol)
+    except Exception:
+        _dn = symbol
     return {
-        "symbol": symbol, "real_symbol": symbol, "display_name": symbol,
+        "symbol": symbol, "real_symbol": symbol, "display_name": _dn,
         "close": None, "change": None, "change_pct": None,
         "ma60": None, "ma20": None, "signals": [],
     }
@@ -1562,6 +1595,9 @@ def judge_closed(symbol, period, slot=None, rules=None, cutoff=None,
     from services import kline_settings as ks_set
     try:
         cfg_rules = _resolve_rules(symbol, rules, symbol_rules)
+        # [2026-11-16] 周期裁剪: rule.params.periods 有值的规则(如 MA5/10 仅日线)只在
+        # 指定周期判定; 老规则无该参数, 行为零变化。
+        cfg_rules = se.filter_rules_for_period(cfg_rules, period)
         cutoff = cutoff if cutoff is not None else _closed_cutoff(period)
         bars = load_window(symbol, period, cutoff=cutoff)
         if bars is None or len(bars) < MIN_BARS:
@@ -1694,6 +1730,8 @@ def _mk_result(period, long_items, short_items, extra=None):
             # 🔴 [2026-10-20 21:00] 中间 bar 缺口(本拍只判了末根, 被跳过的中间 bar 所属标的)。
             #   上层 _period_loop 据此触发一次盘内补扫; 空列表 = 无缺口。
             "gap_symbols": list((extra or {}).get("gap_symbols") or []),
+            # 🔴 [2026-11-17] 缺口起点(sym -> bar_time), 供精准补判只回放缺口小段。
+            "gap_starts": dict((extra or {}).get("gap_starts") or {}),
         },
         "long": long_items,
         "short": short_items,
@@ -1910,6 +1948,8 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
     #   检测到就记进 stats.gap_symbols, 由上层(_period_loop)触发一次盘内补扫兜底
     #   (backfill_from_store 逐根判 + 唯一键幂等落库, 见 scan_engine._catchup_gap)。
     gap_syms = []
+    gap_starts = {}   # 🔴 [2026-11-17] sym -> 缺口起点(判定推进到的上一根 bar_time);
+                      #   供 _catchup_gap 只回放缺口小段(而非整盘), 秒级补齐。
     for sym in symbols:
         est = _est.get(sym)
         if est is not None:
@@ -1934,6 +1974,7 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
                 _pi = bars.index.get_loc(pd.Timestamp(prev))
                 if bars.index.get_loc(target) - _pi > 1:
                     gap_syms.append(sym)
+                    gap_starts[sym] = pd.Timestamp(prev).to_pydatetime()
             except (KeyError, ValueError):
                 # 🔴 [2026-10-21 16:20 jd 14:45 金叉漏报实锤] prev 滑出 win=2 预检窗口
                 #   (judged 停在更早的 bar, 如重启后补数高峰挤压判定拍 -> 一次落后 >=2 根):
@@ -1942,6 +1983,8 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
                 try:
                     if pd.Timestamp(prev) < bars.index[0]:
                         gap_syms.append(sym)
+                        # 起点取窗口下界(prev 已滑出, 用窗口最早 bar 作保守起点, 幂等无害)
+                        gap_starts[sym] = bars.index[0].to_pydatetime()
                 except Exception:
                     pass           # 换月重灌等异常窗口: 放弃本拍缺口标记
             except Exception:
@@ -1958,7 +2001,7 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
                 all_ms=int((time.time() - t0) * 1000))
         return _mk_result(period, [], [], {
             "elapsed": time.time() - t0, "total": len(symbols),
-            "gap_symbols": gap_syms,
+            "gap_symbols": gap_syms, "gap_starts": gap_starts,
         })
 
     own = executor is None
@@ -2027,10 +2070,28 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
                         slot_d["meta"] = res2
                         break
     for sym, d in per_sym.items():
-        meta = d["meta"] or {"symbol": sym, "real_symbol": sym,
-                             "display_name": sym, "close": None,
-                             "change": None, "change_pct": None,
-                             "ma60": None, "ma20": None}
+        if d["meta"]:
+            meta = d["meta"]
+            # [2026-11-19] 若 meta 里的 display_name 仍是裸码(主连码), 补中文映射
+            if not meta.get("display_name") or meta.get("display_name") == sym \
+                    or meta.get("display_name") == meta.get("real_symbol"):
+                try:
+                    from services import futures_db as _fdb
+                    meta = dict(meta)
+                    meta["display_name"] = _fdb.symbol_display_name(
+                        sym, meta.get("real_symbol") or sym)
+                except Exception:
+                    pass
+        else:
+            try:
+                from services import futures_db as _fdb
+                _dn = _fdb.symbol_display_name(sym, sym)
+            except Exception:
+                _dn = sym
+            meta = {"symbol": sym, "real_symbol": sym,
+                    "display_name": _dn, "close": None,
+                    "change": None, "change_pct": None,
+                    "ma60": None, "ma20": None}
         res = dict(meta)
         res["signals"] = d["signals"]
         for side, it in _side_split(res):
@@ -2047,7 +2108,7 @@ def scan_period_from_store(symbols, slot, period="day", rules=None, max_workers=
     return _mk_result(period, long_items, short_items, {
         "elapsed": time.time() - t0, "total": len(symbols),
         "scanned": scanned, "failed": failed,
-        "gap_symbols": gap_syms,
+        "gap_symbols": gap_syms, "gap_starts": gap_starts,
     })
 
 
@@ -2152,6 +2213,8 @@ def _judge_at(symbol, period, slot, rules, bars, target, symbol_rules, symbol_tp
     from services import scan_engine as se
     try:
         cfg_rules = _resolve_rules(symbol, rules, symbol_rules)
+        # [2026-11-16] 周期裁剪(与 judge_closed 同口径): MA5/10 金叉死叉仅日线回放。
+        cfg_rules = se.filter_rules_for_period(cfg_rules, period)
         target = pd.Timestamp(target)
         if target not in bars.index or len(bars) < MIN_BARS:
             return None
@@ -2239,6 +2302,95 @@ EDGE_SAVE_INTERVAL = 5.0                                  # 落库节流(秒)
 _EDGE_LAST_SAVE = {}                                      # (period) -> 上次落库时刻
 _EDGE_LOCK = threading.Lock()
 
+# 🔴 [2026-11-12 性能整改 #1] 成型 bar 指纹缓存(用户 11-12 批准)
+#   背景: 幻影扫描每 5s 对 87 只 x 3 周期全量重算 compute_all + detect_signals,
+#   11-12 cross_trace.log 实锤扫描占空比 96%(7.7 分钟里 7.4 分钟在跑), 检出信号
+#   77~93% 被 INSERT IGNORE 丢弃 —— 同一根成型 bar 被反复全量重算约 60 次。
+#   做法: 缓存键 = (symbol, period, 源序列末根指纹)。指纹不变 => 派生/指标/判定结果
+#   逐位相同 => 直接复用上次结果, 连派生(resample)都跳过, 零语义损失。
+#   ⚠️ 不能只按 bar_time 缓存: 成型中那根 bar 的价格在收盘前持续变动, 交叉可能
+#      在 bar 中途才形成; 只按 bar_time 跳会漏掉"盘中刚出现的幻影金叉/死叉",
+#      直接违背 10-21 用户裁定「实时性优先」。指纹含末根 OHLCV, 价格一变立即重算。
+#   指纹额外含【倒数第二根 datetime】: 天勤成型中末根 datetime=0, 换 bar 时单看
+#      末根 OHLCV 可能与上一根末值撞车(一字线僵尸品种), 倒数第二根必变, 可靠区分。
+EDGE_BAR_CACHE_ENABLED = _env_flag("EDGE_BAR_CACHE", "1")
+
+# 🔴 [2026-11-12 性能整改 #5, 用户批准「其它状态不在幻影上算就别浪费资源」]
+#   实证(11-12, tmp/probe_edge_macd_only_1112.py):
+#     * t_scan_edge_signal 全表 2512 条只有 macd_golden(1196) / macd_death(1316),
+#       背离/RSI/KDJ/BOLL 等其它状态【一条都没产出过】;
+#     * 幻影规则源 fk._monitor_rules() 实际是 4 条(2 条 macd_cross + 2 条 divergence),
+#       但 84 组「把真实交叉截成末根」定向用例里 divergence 在末根产出 0 条;
+#     * 裁成「只判 macd_cross」后信号集合与现状完全一致, 金叉/死叉全保留;
+#     * compute_all(22 个指标) 与单算 macd() 的 DIF/DEA/BAR 逐位一致。
+#   语义依据: 幻影的原始需求是「金叉/死叉没闭合也放出来」(见 EDGE 段首注释),
+#       其它状态本就不属于幻影; 正式信号链路仍跑全套规则, 不受本开关影响。
+#   回退: 环境变量 EDGE_ONLY_MACD=0 -> 恢复 compute_all + 全规则并集。
+EDGE_ONLY_MACD = _env_flag("EDGE_ONLY_MACD", "1")
+_EDGE_CROSS_RULE_TYPES = ("macd_cross",)
+
+
+def _edge_cross_rules(rules):
+    """幻影只留交叉类规则(其余状态由正式信号链路负责)。"""
+    if not EDGE_ONLY_MACD:
+        return rules
+    return [r for r in (rules or [])
+            if isinstance(r, dict)
+            and str(r.get("type", "")).startswith(_EDGE_CROSS_RULE_TYPES)]
+
+
+def _edge_macd_indicators(df):
+    """幻影判定只需 DIF/DEA/BAR —— 与 compute_all 内 macd(c) 逐位一致, 省掉其余 19 个指标。"""
+    dif, dea, bar = indicators.macd(df["close"].astype(float))
+    return {"macdDif": dif, "macdDea": dea, "macdBar": bar}
+
+_EDGE_BAR_CACHE = {}          # (symbol, period, fingerprint) -> result(只读快照)
+_EDGE_BAR_LAST_KEY = {}       # (symbol, period) -> 当前指纹 key(换 bar 时清旧条目)
+_EDGE_BAR_LOCK = threading.Lock()
+_EDGE_BAR_CACHE_MAX = 4096    # 上限保护(87 只 x 3 周期, 正常 < 1000)
+
+
+def _edge_bar_fingerprint(df):
+    """源 K 线序列末根指纹: 换 bar / 任何 tick 变动都会改变它。"""
+    try:
+        n = len(df)
+        prev_dt = int(df["datetime"].iloc[-2]) if n >= 2 else 0
+        last_dt = int(df["datetime"].iloc[-1])
+        r = df.iloc[-1]
+        return (prev_dt, last_dt,
+                float(r.get("open", 0) or 0), float(r.get("high", 0) or 0),
+                float(r.get("low", 0) or 0), float(r.get("close", 0) or 0),
+                float(r.get("volume", 0) or 0))
+    except Exception:
+        return None
+
+
+def _edge_cache_get(key):
+    """命中返回深拷贝(signals 内的 dict 会被调用方改写 symbol, 不能共享)。"""
+    with _EDGE_BAR_LOCK:
+        hit = _EDGE_BAR_CACHE.get(key)
+    if hit is None:
+        return None
+    out = dict(hit)
+    out["signals"] = [dict(s) for s in (hit.get("signals") or [])]
+    return out
+
+
+def _edge_cache_put(key, result):
+    """每个 (symbol, period) 只留当前指纹一条, 换 bar 自动淘汰旧条目。"""
+    snap = dict(result)
+    snap["signals"] = [dict(s) for s in (result.get("signals") or [])]
+    with _EDGE_BAR_LOCK:
+        sk = key[:2]
+        old = _EDGE_BAR_LAST_KEY.get(sk)
+        if old is not None and old != key:
+            _EDGE_BAR_CACHE.pop(old, None)
+        if len(_EDGE_BAR_CACHE) > _EDGE_BAR_CACHE_MAX:
+            _EDGE_BAR_CACHE.clear()
+            _EDGE_BAR_LAST_KEY.clear()
+        _EDGE_BAR_CACHE[key] = snap
+        _EDGE_BAR_LAST_KEY[sk] = key
+
 _EDGE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS t_scan_edge_signal (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -2312,6 +2464,16 @@ def detect_edge_signals(symbol, period, slot=None, rules=None, symbol_rules=None
         if df is None or len(df) < EDGE_MIN_BARS:
             return {"ok": False, "forming": False, "bar_time": None, "signals": []}
         df = df.copy()
+        # [2026-11-12 #1] 成型 bar 指纹缓存: 数据没变 -> 派生/指标/判定结果必然相同,
+        #   直接复用, 跳过后面最贵的 resample + compute_all + 全规则 detect_signals。
+        _cache_key = None
+        if EDGE_BAR_CACHE_ENABLED:
+            _fp = _edge_bar_fingerprint(df)
+            if _fp is not None:
+                _cache_key = (str(symbol), str(period), _fp)
+                _hit = _edge_cache_get(_cache_key)
+                if _hit is not None:
+                    return _hit
         # 🔴 [2026-10-21 幻影链路两层修复] 全天 0 条实锤(t_scan_edge_signal 全表空):
         # ① 原来用 pd.to_datetime(df.index) —— df 的 index 是 RangeIndex(0..n-1),
         #    转出来全是 1970 -> 成型判定 1970+dur <= now 恒真 -> 永远判"已闭合"返回空。
@@ -2353,14 +2515,31 @@ def detect_edge_signals(symbol, period, slot=None, rules=None, symbol_rules=None
             bars = df.tail(EDGE_MIN_BARS * 3)
         if bars is None or bars.empty:
             return {"ok": False, "forming": False, "bar_time": None, "signals": []}
+        # 🔴 [2026-11-12 性能整改 #2] 无成交/僵尸品种前置跳过。
+        #   detect_signals 末尾(10-09 无成交过滤)本来就会丢弃触发 bar volume<=0
+        #   的全部信号, 但那时 compute_all(22 个指标) + 10 类规则全序列判定已跑完。
+        #   这里在重算前用【同一 bars 同一末根】判断, 结果逐位一致, 纯省 CPU, 零漏报。
+        if "volume" in bars.columns:
+            _last_vol = float(bars["volume"].iloc[-1])
+            if not (_last_vol == _last_vol and _last_vol > 0):
+                _empty = {"ok": False, "forming": False, "bar_time": None, "signals": []}
+                if _cache_key is not None:
+                    _edge_cache_put(_cache_key, _empty)
+                return _empty
         last = pd.Timestamp(bars.index[-1])
         now = pd.Timestamp(_bj_now())
         if last + pd.Timedelta(seconds=dur) <= now:
-            return {"ok": False, "forming": False, "bar_time": None,
-                    "signals": []}          # 末根已闭合 -> 不是幻影, 交给正式链路
+            _empty = {"ok": False, "forming": False, "bar_time": None,
+                      "signals": []}       # 末根已闭合 -> 不是幻影, 交给正式链路
+            if _cache_key is not None:
+                _edge_cache_put(_cache_key, _empty)
+            return _empty
         # 指标 + 判定(只取末根)
-        ind = indicators.compute_all(bars)
-        cfg_rules = _resolve_rules(symbol, rules or [], symbol_rules)
+        # [2026-11-12 #5] 幻影只判交叉 -> 只算 MACD 三序列 + 裁掉 divergence 等其它规则。
+        #   正式信号链路(scan_symbols / judge_closed)完全不变, 仍跑全套 22 指标与全部规则。
+        ind = (_edge_macd_indicators(bars) if EDGE_ONLY_MACD
+               else indicators.compute_all(bars))
+        cfg_rules = _edge_cross_rules(_resolve_rules(symbol, rules or [], symbol_rules))
         sigs = se.detect_signals(bars, ind, _rules_for_pinned_bar(cfg_rules, len(bars)))
         n = len(bars)
         picked = [s for s in (sigs or []) if s.get("idx") is not None and int(s["idx"]) == n - 1]
@@ -2372,8 +2551,11 @@ def detect_edge_signals(symbol, period, slot=None, rules=None, symbol_rules=None
             item["close"] = _num(bars["close"].iloc[-1])
             item["real_symbol"] = real
             out.append(item)
-        return {"ok": True, "forming": True, "bar_time": last.to_pydatetime(),
-                "signals": out}
+        _result = {"ok": True, "forming": True, "bar_time": last.to_pydatetime(),
+                   "signals": out}
+        if _cache_key is not None:
+            _edge_cache_put(_cache_key, _result)
+        return _result
     except Exception as e:
         return {"ok": False, "forming": False, "bar_time": None, "signals": [],
                 "error": str(e)}

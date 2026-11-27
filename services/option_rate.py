@@ -41,17 +41,18 @@
 _rest_days / _fmt），不重复实现，避免两套口径漂移。
 性能约定：只订阅每个品种最近月份的平值 CALL/PUT，不整链冷订阅。
 """
+import bisect
 import html
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, date
 
 from flask import request, jsonify
 
 from services import futures_db, option_greeks
 from services.opt_special_pages import (
-    _batch_quote_map, _list_option_products, _rest_days, _fmt,
-    _fetch_underlying_hv,
+    _batch_quote_map, _list_option_products, list_option_expiry_pairs,
+    _rest_days, _fmt, _fetch_underlying_hv,
 )
 
 # 由 register_routes 注入
@@ -125,7 +126,7 @@ def _get_underlying_hv(underlying, slot):
 # [2026-11-02] IVP 口径(对齐 openvlab): 当前平值 IV 在过去一年(~250交易日)每日平值 IV
 # 序列中的百分位——80% 表示当前 IV 比 200 天都高, 偏贵(卖权为主); 越接近 0% 越便宜(买权为主)。
 # 数据分层(用户拍板): 现值用扫描实时 IV(立即可用); HIV 历史每日落库自然积累 +
-# 盘后慢进程回填(另案); n>=60 才出 IVP, 不足时展示 IV 现值。
+# 盘后慢进程回填(另案); n>=20 才出 IVP, 不足时展示 IV 现值(11-12 由 60 放宽, 覆盖新上市期权)。
 def _prefix_of(underlying):
     """DCE.m2611 -> DCE.m / CZCE.UR508 -> CZCE.UR / SSE.10002513 -> SSE.(过滤)"""
     u = str(underlying or '')
@@ -165,14 +166,261 @@ def _front_month_iv_by_prefix(rows):
     return out
 
 
-def _persist_atm_iv(rows):
-    """把本轮扫描的前月平值 IV 按品种前缀聚合(CALL/PUT平均) upsert 当日一条(与回填同口径)。"""
-    cur = _front_month_iv_by_prefix(rows)
-    if not cur:
+def _persist_atm_iv(cur):
+    """把本轮「当前平值 IV」按品种前缀 upsert 当日一条(legacy / 30d, 逐字保留)。
+
+    legacy: cur=前月 last 口径；30d: cur=近月+次月中间价插值到 30 天的固定期限隐波。
+    [2026-11-13] strict 不再走这里: 盘中每轮覆盖当日行会把噪声写进历史, 且 15:05 后
+    到夜盘逐轮覆盖最终会归档成夜盘 last, 与回填的日线 close 不同源。strict 的每日
+    观测由 _finalize_daily_iv() 在日盘收盘后一次性定稿, DB 与内存写同一份。
+    """
+    if not cur or _ivp_mode() == 'strict':
         return
     today = datetime.now().strftime('%Y-%m-%d')
     items = [(pre, today, iv) for pre, iv in cur.items()]
     futures_db.upsert_iv_hist(items)
+
+
+# strict 模式的历史序列: 每日一个 30 天固定期限平值隐波观测(由 backfill_hiv --mode 30d 回填)。
+# 定义在文件靠前, 供 _persist_atm_iv(本文件上方) 与 _iv_hist_table 共用。
+_STRICT_IV_TABLE = 't_option_iv_hist_30d'
+
+# ===================== 30 天固定期限平值隐波（2026-11-10，对齐竞品「1个月滚动窗口」） =====================
+# 竞品原文: 「平值隐波(1个月滚动窗口)的现值处于过去一年历史数据中的百分位」。
+# 我们原实现用【最临到期前月】的 ATM IV：剩余天数在 30→0 天之间周期性变化，临到期
+# 几天的薄合约最新成交价噪声极大（实测豆油 6 分钟内现值 11.48%→11.82%，IVP 29.6%→40.7%，
+# 一行代码没改）。固定 30 天期限 + 买卖中间价能把现值稳定下来，且与回填后的历史同口径。
+_IVP30_TTL = 300.0                 # 5min 节流: 固定期限现值无需秒级更新, 避免每轮多订阅一倍合约
+_IV30_LOCK = threading.Lock()
+_IV30_CACHE = {'ts': 0.0, 'data': {}}
+_IVP_MODE_TTL = 60.0
+_IVP_MODE_CACHE = {'mode': 'legacy', 'ts': 0.0}
+
+
+def _ivp_mode():
+    """DB meta 开关(60s 缓存): 'legacy' 默认 / '30d' 由盘后全量回填成功后写入 /
+    'strict' 严格按竞品 IVP 定义(本轮新增, 见 compute_ivp_strict)。"""
+    now = time.time()
+    if _IVP_MODE_CACHE['ts'] and now - _IVP_MODE_CACHE['ts'] < _IVP_MODE_TTL:
+        return _IVP_MODE_CACHE['mode']
+    mode = futures_db.get_ivp_mode()
+    _IVP_MODE_CACHE.update({'mode': mode, 'ts': now})
+    return mode
+
+
+def _compute_const30_iv(slot, wanted=None, strict=False):
+    """近月/次月等多档 ATM 反解 IV，再按剩余自然日插值到 30 天固定期限。
+
+    只读行情、零落库、零额外连接(复用费率扫描同一个 slot)；最多取 3 档未到期月份
+    (通常 2 档就能夹住 30 天)，每品种多约一组平值 CALL/PUT，由 _IVP30_TTL 限制
+    为每 5min 一次。wanted 为优先池前缀集合时只算子集(快扫用)；返回 {prefix: iv30}。
+
+    [2026-11-16 实测升级] 价格源改为买卖中间价(mid)优先 —— 用闲置账户与 OpenVlab
+      同档实时对表(2026-11-16), 确认其口径为「30 天窗口档 + 平值 CALL/PUT 平均 +
+      bid/ask 中间价 + 交易日年化」, 5/6 品种残差 0.3~1.2 个 IV 点。薄合约的陈旧
+      last 会带来 3 点级失真(PX 实测 last 27.69 / mid 30.94 / 对方 29.70, last 单边
+      偏离), 且这正是临到期冻结平台的同类病灶 —— 故 strict 现值翻转成 mid 优先,
+      无盘口才回落 last。历史分母仍为日线 close(天勤不提供逐日历史 bid/ask, 无法
+      回填 mid), mid-close 属随机噪声非系统性偏差, B 阶段全量重跑后以横截面对比
+      验收残差。
+    [2026-11-12 strict] 现值与历史序列同口径的其余约束保持：
+      · 年化剩余时间 t 统一以【当日 00:00】为基准 —— 历史回填逐日用的是
+        annualized_t_trading(ex, now=该日00:00)，含当日；而盘中/盘后用 datetime.now()
+        会在 15:00 后从次日起算，t 偏小使反解 IV 被放大 sqrt 倍(实测临到期 5 天
+        的品种放大 1.155 ≈ +2.5 个隐波点)。统一基准后分子分母才是同一把尺子。
+    [2026-11-12 二轮] 再补两条同源约束(与 backfill_hiv --mode 30d 完全一致):
+      · 剔除剩余自然日 < option_greeks.CONST30_MIN_DTE(7) 的临到期档 —— 历史回填
+        已用 const30_iv 过滤掉这些失真档, 现值若继续订阅并混入会让分子偏高；
+      · 合成只调 option_greeks.const30_iv(), 不再另写 (30.0,'linear') 参数。
+    ivp_mode='30d' 的旧路径逐字保留(它从未上线, 但仍不擅自改变其行为)。
+    """
+    if slot is None or slot.status != 'online' or slot.client is None:
+        return {}
+    pairs = list_option_expiry_pairs()
+    today = date.today()
+    # strict 与历史回填共用同一个临到期过滤阈值; 30d 旧路径仍是 dte>0(即 >=1)
+    min_dte = option_greeks.CONST30_MIN_DTE if strict else 1
+    by_pre = {}
+    for pk, items in pairs.items():
+        if not items:
+            continue
+        # 🔴 先剔掉今日/已到期档: 它们 dte<=0 在插值前必被丢弃, 提前过滤既少订阅一组
+        # 平值 CALL/PUT, 也避免"取前三档"被到期档占位导致实际只剩一档夹不住 30 天。
+        # [2026-11-12 strict] 进一步剔除 dte<7 的临到期失真档(与 const30_iv / 历史回填同源)。
+        live = []
+        for u, ex in items:
+            try:
+                if (date.fromisoformat(ex) - today).days >= min_dte:
+                    live.append((u, ex))
+            except Exception:
+                continue
+        if not live:
+            continue
+        pre = _prefix_of(live[0][0])
+        if not pre or (wanted and pre not in wanted):
+            continue
+        # 取前三档未到期月份: 两档通常就能夹住 30 天, 多留一档防单档行情缺失;
+        # 每品种最多 3 个月份 × 平值 CALL/PUT, 且 5min 才跑一次。
+        by_pre[pre] = list(live[:3])
+    if not by_pre:
+        return {}
+    us = sorted({u for its in by_pre.values() for u, _e in its})
+    uq = _batch_quote_map(us, max_wait=4.0, slot=slot)
+    if not uq:
+        uq = _batch_quote_map(us, max_wait=6.0, slot=slot)
+    entries, opt_syms = [], []
+    for pre, its in by_pre.items():
+        for u, ex in its:
+            S = (uq.get(u) or {}).get('last')
+            if not S:
+                continue
+            try:
+                # [2026-11-18] 只取本系列行权日的腿: 排除过期系列组合合约(MSC/-MS-)遮蔽
+                chain = _get_option_chain(u, ex)
+            except Exception:
+                continue
+            if not chain or not chain.get('strikes'):
+                continue
+            best = pick_atm(chain, S)
+            if not best:
+                continue
+            # [2026-11-18] 双保险: 逐腿校验行权日必须等于本系列 ex —— 防 DB 其它错挂数据
+            #   (组合合约/错系列腿的 exercise 与 (u, ex) 不一致, 一律弃用该腿)
+            def _leg_ok(leg):
+                return bool(leg) and str(leg.get('exercise') or '') == str(ex)
+            csym = best['call']['symbol'] if _leg_ok(best.get('call')) else None
+            psym = best['put']['symbol'] if _leg_ok(best.get('put')) else None
+            if not csym and not psym:
+                continue
+            entries.append((pre, ex, float(S), float(best['strike']), csym, psym))
+            for s in (csym, psym):
+                if s:
+                    opt_syms.append(s)
+    if not entries:
+        return {}
+    # 🔴 期权必须 require_last=False: 薄近月/次月常常整场没有一笔成交(last 为空),
+    # 但 bid/ask 是有的。若沿用默认 require_last=True, _batch_quote_map 会把这些合约
+    # 全部判为"行情未到达"丢弃 —— 中间价口径就退化成 last, 30 天对齐等于白做。
+    qmap = _batch_quote_map(opt_syms, max_wait=3.0, slot=slot, require_last=False)
+    if opt_syms and not qmap:
+        qmap = _batch_quote_map(opt_syms, max_wait=6.0, slot=slot, require_last=False)
+    r_free = option_greeks.RISK_FREE_RATE
+    # strict: t 基准与历史回填逐日口径一致(该日 00:00, 含当日)
+    t_base = datetime.combine(today, datetime.min.time()) if strict else None
+    per_pre = {}
+    for pre, ex, S, K, csym, psym in entries:
+        try:
+            dte = (date.fromisoformat(ex) - today).days
+        except Exception:
+            continue
+        if dte < min_dte:
+            continue
+        t = (option_greeks.annualized_t_trading(ex, now=t_base) if strict
+             else option_greeks.annualized_t_trading(ex))
+        if not t or t <= 0:
+            continue
+        ivs = []
+        for side, sym in (('CALL', csym), ('PUT', psym)):
+            q = qmap.get(sym) or {}
+            bid, ask, last = q.get('bid'), q.get('ask'), q.get('last')
+            mid = ((bid + ask) / 2.0 if (bid and ask and bid > 0 and ask > 0) else None)
+            # [2026-11-16] strict 与 30d 统一: 现值优先买卖中间价(mid, 挂单共识, 不受
+            # 薄合约陈旧 last 污染 —— 实测 PX last 偏 3 点, mid 与 OpenVlab 残差
+            # 0.3~1.2 点); 无盘口才回落 last。历史分母是日线 close(天勤无逐日历史
+            # bid/ask 可回填), mid-close 为随机噪声, 横截面对比在 B 阶段验收。
+            px = mid if mid else (last if (last and last > 0) else None)
+            if not px or px <= 0:
+                continue
+            iv = option_greeks.compute_impv(S, px, K, r_free, t, side)
+            if iv:
+                ivs.append(iv)
+        if ivs:
+            per_pre.setdefault(pre, []).append((dte, sum(ivs) / len(ivs)))
+    out = {}
+    for pre, pts in per_pre.items():
+        # strict: 唯一同源口径(过滤临到期失真档), 与历史回填 const30_iv 完全一致;
+        # 30d 旧模式保持原调用, 行为零回归。
+        iv = (option_greeks.const30_iv(pts) if strict
+              else option_greeks.const_maturity_iv(pts, 30.0, 'linear'))
+        if iv:
+            out[pre] = iv
+    return out
+
+
+def _maybe_refresh_iv30(slot, wanted=None):
+    """全量轮调用：模式为 30d / strict 且缓存过期才重算；算空保留旧值、30s 后重试。"""
+    mode = _ivp_mode()
+    if mode not in ('30d', 'strict'):
+        return
+    now = time.time()
+    with _IV30_LOCK:
+        if _IV30_CACHE['ts'] and now - _IV30_CACHE['ts'] < _IVP30_TTL:
+            return
+    try:
+        data = _compute_const30_iv(slot, wanted, strict=(mode == 'strict'))
+    except Exception as e:
+        print('[期权费率] 30天平值隐波计算失败(保留旧值):', repr(e)[:120], flush=True)
+        data = {}
+    with _IV30_LOCK:
+        if data:
+            _IV30_CACHE.update({'ts': now, 'data': data})
+        else:
+            _IV30_CACHE['ts'] = now - _IVP30_TTL + 30.0
+
+
+def _current_iv_map(rows):
+    """IVP 现值唯一入口：模式决定口径，legacy 行为逐字不变。"""
+    if _ivp_mode() in ('30d', 'strict'):
+        with _IV30_LOCK:
+            return dict(_IV30_CACHE.get('data') or {})
+    return _front_month_iv_by_prefix(rows)
+
+
+# ===================== 严格按竞品定义的 IVP（2026-11-12，模式 strict） =====================
+# 竞品原文: 「平值隐波(1个月滚动窗口)的现值处于过去一年历史数据中的百分位…
+#   一年约 250 个交易日，把这 250 天每天的隐波从低到高排序，看当前隐波能排到什么位置。」
+# 拆解出的硬约束:
+#   ① 分母 = 过去一年【每日一个】同口径的「30 天固定期限平值隐波」观测, 不含当前值本身;
+#   ② 分子 = 【同一个指标】的当前值(可以实时, 但期限/价格源/年化 t 必须与分母一致);
+#   ③ 排名 = 当前值插入升序序列后的位置 / 序列长度, 0~100%; 不设样本门槛
+#      (竞品对上市不足一年的品种按已有全部历史算分位, 页面用 n 标注真实天数)。
+# 因此 strict 与 legacy 的差别不是「调参数」, 而是分子分母是否同口径:
+#   legacy = 前月(0~30天摆动)+盘中last+盘后少算一天t  vs  日线close前月历史(尾部还混了实时值)
+#   strict = 30天固定期限+最新成交价+当日00:00的t      vs  30天固定期限+日线close+同日00:00的t
+# 开关: t_ivp_meta ivp_mode='strict'(空表=legacy, 线上默认零变化); 切模式需重启以重载历史序列。
+
+
+def _iv_hist_table():
+    """strict 读 30d 影子表(每日固定期限序列); 其它模式仍读主表。"""
+    return _STRICT_IV_TABLE if _ivp_mode() == 'strict' else 't_option_iv_hist'
+
+
+def compute_ivp_strict(series_values, current_iv):
+    """纯函数：把当前值插入过去一年每日序列, 返回 (百分位, 样本数)。
+
+    series_values 应为【不含当前值本身】的历史观测；current_iv 为其同口径现值。
+    无门槛(竞品定义里没有「不足 N 天不显示」), 仅 n<2 时不足以谈分位, 返回 (None, n)。
+    用 bisect_left 实现「从低到高排序看排到哪」, 与 sum(v<x)/n 数值等价。
+    """
+    vals = []
+    for v in series_values or []:
+        try:
+            f = float(v)
+            if f > 0:
+                vals.append(f)
+        except (TypeError, ValueError):
+            continue
+    vals.sort()
+    n = len(vals)
+    if current_iv is None or n < 2:
+        return None, n
+    try:
+        x = float(current_iv)
+    except (TypeError, ValueError):
+        return None, n
+    if x <= 0:
+        return None, n
+    return round(bisect.bisect_left(vals, x) / n * 100.0, 1), n
 
 
 # ===================== IVP 内存快照（后台线程拥有，请求路径只读） =====================
@@ -180,7 +428,23 @@ def _persist_atm_iv(rows):
 # 旧实现在【请求路径】同步读 15326 行 + 算排名, 600s 缓存过期那一发撞盘中 GIL 饱和
 # 会被放大到 40s 超时。现在：后台扫描线程读一次全表常驻内存 -> 每轮把当日值在内存里
 # 同日覆盖/跨日追加 -> 算好 68 前缀快照；/api/ivp 只读字典, 零 DB 零计算。
-_IVP_MIN_N = 60                        # 历史样本 >=60 才出 IVP; 不足只出 IV 现值
+# [2026-11-12] 60 -> 20: 原门槛把「新上市期权」整类挡在百分位之外, 只回退显示原始 IV 现值,
+# 与竞品(按上市以来全部已有历史算分位)根本不是同一个指标。实例: 不锈钢 SHFE.ss n=39,
+# 页面显示 14.x%(原始IV) vs 竞品 70%(百分位); 用同一段 39 天历史实算分位 = 69~72%, 精确对齐。
+# 20 天以下(如 CZCE.ZC 仅 7 天)分位数无统计意义, 仍回退显示 IV 现值。
+_IVP_MIN_N = 20                        # 历史样本 >=20 才出 IVP; 不足只出 IV 现值
+
+# [2026-11-13 strict 日频定稿] 竞品「过去一年」约 250 个交易日。分子/分母都用收盘
+# 定稿观测 -> 日内不漂、重启不跳、逐日可比; 样本不足直接不出数(不显示不准的值)。
+_IVP_WINDOW_DAYS = 250                 # 分母窗口: 定稿日之前最多 250 个交易日
+_IVP_STRICT_MIN_N = 240                # 少于 240 天不出 IVP(容忍 <=10 天缺档)
+_IV_FINALIZE_START = 15 * 60 + 5       # 日盘收(15:00)后开始定稿
+_IV_FINALIZE_END = 21 * 60             # 夜盘开(21:00)后不再定稿: last 变夜盘价, 与日线 close 不同源
+# 定稿门禁比离线清洗(CONST30_MAX_STEP=0.08)宽松: 清洗能看「次日是否回落」判孤立尖峰,
+# 定稿看不到次日。旧影子表实测 >8 点跳变 627 次、top10 全是 40~60 点的临到期反解失真,
+# 但真实高波动日也是 8~15 点且正是分位尾部 -> 只硬拦 >20 点的极端失真, 8~20 点告警留痕。
+_IV_FINALIZE_MAX_STEP = 0.20
+_IV_FINALIZE_STATE = {'day': None, 'ts': 0.0, 'done': set()}  # 当日已定稿品种 + 15min 重算节流
 _IV_SERIES_LOCK = threading.RLock()    # 嵌套调用链必须 RLock
 _IV_SERIES = None                      # {prefix: [(day_str, iv), ...]} 按日升序, 进程内常驻
 _IV_SNAPSHOT = {'data': {}, 'ts': 0.0}
@@ -192,13 +456,17 @@ _SCAN_WAKE = threading.Event()         # 新前缀 -> 唤醒扫描线程快扫(�
 
 
 def _load_iv_series_once():
-    """后台线程调用：一次性把 t_option_iv_hist 全表读进内存(约 1.5 万行/0.28s)。
-    之后不再回查 DB —— 日内当日值由 _merge_today_iv 在内存里同日覆盖/跨日追加。"""
+    """后台线程调用：一次性把 IV 历史表全表读进内存(约 1.5 万行/0.28s)。
+    之后不再回查 DB —— 日内当日值由 _merge_today_iv 在内存里同日覆盖/跨日追加。
+    [2026-11-12] strict 模式改读 30d 影子表(每日固定期限序列), 表由 _iv_hist_table 白名单给出。
+    ⚠️ 切 ivp_mode 后必须重启: 本函数只在启动预热时跑一次, 运行中切模式不会重载序列。
+    """
     global _IV_SERIES
     conn = futures_db.get_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT prefix, day, iv FROM t_option_iv_hist ORDER BY prefix, day")
+            cur.execute("SELECT prefix, day, iv FROM %s ORDER BY prefix, day"
+                        % _iv_hist_table())
             rows = cur.fetchall()
     finally:
         conn.close()
@@ -224,9 +492,13 @@ def _load_iv_series_once_if_needed():
 
 
 def _merge_today_iv(cur):
-    """扫描轮产物(前月 IV)合进内存序列：同日覆盖, 跨日追加。cur={prefix: iv}。"""
+    """扫描轮产物(前月 IV)合进内存序列：同日覆盖, 跨日追加。cur={prefix: iv}。
+
+    [2026-11-13] strict 下不再合并: 历史序列只由 _finalize_daily_iv() 收盘后写一条,
+    盘中实时值并入会让次日分母带上噪声, 且重启前后(内存 vs DB)不一致。
+    """
     global _IV_SERIES
-    if not cur:
+    if not cur or _ivp_mode() == 'strict':
         return
     today = datetime.now().strftime('%Y-%m-%d')
     with _IV_SERIES_LOCK:
@@ -238,6 +510,95 @@ def _merge_today_iv(cur):
                 arr[-1] = (today, float(iv))
             else:
                 arr.append((today, float(iv)))
+
+
+def _finalize_daily_iv(slot):
+    """[2026-11-13 strict] 日盘收盘后一次性定稿当日唯一一条 30d 观测。
+
+    修掉的三个稳定性缺口:
+      ① 旧 _merge_today_iv 每轮把盘中实时值写进内存序列, 次日进分母, 与 DB 归档值
+         (15:05 后逐轮覆盖) 不一致 -> 重启前后 IVP 跳;
+      ② 旧 _persist_atm_iv 的跳变门禁拿 arr[-1] 当「前一日」, 而它已被 ① 覆盖成
+         同日实时值, abs(diff)≈0 -> 门禁恒不触发, 坏 tick 会进 250 天历史;
+      ③ 15:05 后到夜盘每 120s 覆盖当日行, 最终归档成夜盘 last, 与回填日线 close 不同源。
+
+    规则: 只在 15:05~21:00(行情静止, last=日盘收盘成交价)定稿, 15min 节流按品种补定;
+    当日已有观测(含重启后从 DB 读到 / 回填补过)则跳过; 门禁比前一交易日归档值;
+    DB 与内存写同一份。
+    """
+    global _IV_SERIES
+    now = datetime.now()
+    today = now.strftime('%Y-%m-%d')
+    minute = now.hour * 60 + now.minute
+    if not (_IV_FINALIZE_START <= minute < _IV_FINALIZE_END):
+        return 0
+    if _IV_FINALIZE_STATE.get('day') != today:
+        _IV_FINALIZE_STATE.update({'day': today, 'ts': 0.0, 'done': set()})
+    if _IV_FINALIZE_STATE['ts'] and (time.time() - _IV_FINALIZE_STATE['ts']) < 900.0:
+        return 0                       # 15min 节流: 窗口内不反复重算 30d
+    done = _IV_FINALIZE_STATE['done']
+    with _IV_SERIES_LOCK:
+        ser = dict(_IV_SERIES or {})
+    # 强制重算, 不复用 5min 缓存(缓存可能还是 15:00 前的盘中值)
+    cur = _compute_const30_iv(slot, strict=True)
+    _IV_FINALIZE_STATE['ts'] = time.time()
+    if not cur:
+        return 0                       # 行情/账户未就绪 -> 15min 后重试, 不写伪值
+    items, skipped, warns = [], [], []
+    for pre, iv in cur.items():
+        if pre in done:
+            continue                   # 本日已定稿/已判异常, 不重复
+        try:
+            v = float(iv)
+        except (TypeError, ValueError):
+            continue
+        if v <= 0:
+            continue
+        arr = ser.get(pre) or []
+        if any(d == today for d, _v in arr):
+            done.add(pre)              # 幂等: 当日已有观测(重启/回填), 不覆盖
+            continue
+        # 门禁比【前一交易日归档值】, 不再拿同日实时值比较
+        prev = None
+        for d, old in reversed(arr):
+            if d < today:
+                try:
+                    prev = float(old)
+                except (TypeError, ValueError):
+                    prev = None
+                break
+        if prev is not None:
+            delta = abs(v - prev)
+            if delta > _IV_FINALIZE_MAX_STEP:
+                # 极端失真(临到期反解/坏 tick 会把 IV 冲到 40%~90%), 不写
+                skipped.append('%s(%.3f->%.3f)' % (pre, prev, v))
+                done.add(pre)
+                continue
+            if delta > option_greeks.CONST30_MAX_STEP:
+                # 真实高波动日也在这个区间, 照常写入, 只留痕供巡检/离线清洗复核
+                warns.append('%s(%.3f->%.3f)' % (pre, prev, v))
+        items.append((pre, today, v))
+    if skipped:
+        print('[期权费率] strict 定稿极端失真, 跳过归档: %s'
+              % ', '.join(skipped[:5]), flush=True)
+    if warns:
+        print('[期权费率] strict 定稿大幅跳变(已写入, 待离线清洗复核): %s'
+              % ', '.join(warns[:5]), flush=True)
+    if not items:
+        return 0
+    futures_db.upsert_iv_hist(items, table=_STRICT_IV_TABLE)
+    # DB 写成功后才同步内存, 两边必须是同一份 items
+    with _IV_SERIES_LOCK:
+        if _IV_SERIES is None:
+            _IV_SERIES = {}
+        for pre, day, v in items:
+            arr = _IV_SERIES.setdefault(pre, [])
+            arr.append((day, v))
+            arr.sort(key=lambda x: x[0])
+            done.add(pre)
+    print('[期权费率] strict 当日观测已定稿: %d 个品种 (%s)'
+          % (len(items), today), flush=True)
+    return len(items)
 
 
 def note_ivp_priority(prefixes):
@@ -268,21 +629,48 @@ def _priority_prefixes():
 
 
 def refresh_ivp_snapshot():
-    """后台线程调用：用内存序列 + 实时 IV 算好全前缀快照。请求路径不再做任何 DB 读/排名。"""
+    """后台线程调用：用内存序列 + 实时 IV 算好全前缀快照。请求路径不再做任何 DB 读/排名。
+
+    [2026-11-12 strict] 严格按竞品定义: 分母排除当日观测(当前值不能给自己当分母)、
+    现值与历史同口径(见 compute_ivp_strict / _compute_const30_iv)。
+    [2026-11-13] strict 改为【日频定稿快照】: 分子取最近一条收盘定稿观测, 分母取它
+    之前的 250 个交易日, 全程不碰实时值; 样本不足 240 天直接不出数。
+    legacy / 30d 分支逐字保留旧行为, 保证开关关闭时零回归。
+    """
     global _IV_SNAPSHOT
     with _RATE_LOCK:
         rows = _RATE_CACHE.get('rows') or []
         rate_ts = _RATE_CACHE.get('ts') or 0.0
-    cur = _front_month_iv_by_prefix(rows)
+    strict = (_ivp_mode() == 'strict')
+    cur = _current_iv_map(rows)
     with _IV_SERIES_LOCK:
-        # 优先池快扫的实时 IV 比全量轮新时才覆盖(全量轮一到自然失效)
-        for pre, (pts, iv) in list(_IV_PRI_LIVE.items()):
-            if pts >= rate_ts:
-                cur[pre] = iv
+        # 优先池快扫的实时 IV 比全量轮新时才覆盖(全量轮一到自然失效)。
+        # strict 下快扫并不重算 30d 现值(只是复用缓存), 覆盖无意义且会污染同口径分子。
+        if not strict:
+            for pre, (pts, iv) in list(_IV_PRI_LIVE.items()):
+                if pts >= rate_ts:
+                    cur[pre] = iv
         series = _IV_SERIES or {}
         out = {}
         for pre in set(cur) | set(series):
             arr = series.get(pre) or []
+            if strict:
+                # [2026-11-13 日频定稿] 分子 = 最近一条收盘定稿观测(今日已定稿=今日,
+                # 否则=上一交易日); 分母 = 该日之前的过去一年(250 交易日)。
+                # 不碰实时值 -> 日内零漂移; 序列从 DB 恢复 -> 重启前后完全一致。
+                # 样本不足则 ivp/iv 都置空 -> 前端 fkIvpHtml 不渲染, 不显示不准的数。
+                if not arr:
+                    continue
+                arr = sorted(arr, key=lambda x: x[0])
+                s = [v for _d, v in arr[:-1]][-_IVP_WINDOW_DAYS:]
+                iv = arr[-1][1]
+                d = {'iv': iv, 'n': len(s), 'ivp': None, 'live': True}
+                if len(s) >= _IVP_STRICT_MIN_N:
+                    d['ivp'] = compute_ivp_strict(s, iv)[0]
+                else:
+                    d['iv'] = None
+                out[pre] = d
+                continue
             s = [v for _d, v in arr]
             iv = cur.get(pre)
             live = iv is not None
@@ -312,16 +700,22 @@ _CHAIN_TTL = 3600.0
 _CHAIN_LOCK = threading.Lock()
 
 
-def _get_option_chain(underlying):
-    """带 TTL 缓存的期权链查询(底层 futures_db.query_option_chain 是纯 SELECT 读, 无副作用)。"""
+def _get_option_chain(underlying, exercise_date=None):
+    """带 TTL 缓存的期权链查询(底层 futures_db.query_option_chain 是纯 SELECT 读, 无副作用)。
+    [2026-11-18] exercise_date 透传: 只取该系列行权日的腿。🔴 实锤根因(菜油 IVP=0):
+      t_option_expiry 里混入了过期系列(2611)的组合合约(MSC/MSP/-MS-C-), 挂在 2701 系列
+      underlying 下; 链聚合"同 strike 取最早行权日"让组合(11-11)压过真合约(12-11);
+      组合合约在 TqSdk 仍有【停走报价】(MSC9900 last=33.5, datetime=11-11), 用它反解
+      ATM IV 崩到 0.7% -> IVP=0%。按系列行权日过滤后组合被排除, pick_atm 落到真单腿。"""
+    key = (underlying, str(exercise_date) if exercise_date else None)
     now = time.time()
     with _CHAIN_LOCK:
-        c = _CHAIN_CACHE.get(underlying)
+        c = _CHAIN_CACHE.get(key)
         if c is not None and now - c[0] < _CHAIN_TTL:
             return c[1]
-    chain = futures_db.query_option_chain(underlying)
+    chain = futures_db.query_option_chain(underlying, exercise_date=exercise_date)
     with _CHAIN_LOCK:
-        _CHAIN_CACHE[underlying] = (now, chain)
+        _CHAIN_CACHE[key] = (now, chain)
     return chain
 
 
@@ -626,7 +1020,9 @@ def _scan_once(fast=False, products_override=None):
              'entries': len(entries), 'computed': computed, 'rows': len(rows),
              'hv_rows': sum(1 for r in rows if r.get('hv') is not None),
              'dur': round(time.time() - t0, 1)}
-    cur_iv = _front_month_iv_by_prefix(rows)
+    if not fast:
+        _maybe_refresh_iv30(slot)
+    cur_iv = _current_iv_map(rows)
     if fast:
         # 优先池插队: 只把实时 IV 灌进快照, 不碰费率页缓存/不落库(全量轮负责历史数据源)。
         # 带时间戳, 全量轮一到 _RATE_CACHE.ts 更新后这些值自然失效, 不会盖掉更新的全量值。
@@ -646,10 +1042,16 @@ def _scan_once(fast=False, products_override=None):
             'etf_ok': _SCAN_STATE.get('etf_ok'), 'etf_note': _SCAN_STATE.get('etf_note', ''),
             'window': in_window,
         })
+    # [2026-11-13 strict] 每日一条收盘定稿观测, 替代盘中逐轮 upsert/merge。
+    if _ivp_mode() == 'strict':
+        try:
+            _finalize_daily_iv(slot)
+        except Exception as _e:
+            print('[期权费率] strict 当日观测定稿失败(下轮重试):', repr(_e))
     # 平值 IV 历史落库(IVP 数据基座): 每轮 upsert 当日一条, 当日值随扫描覆盖为最新。
     # 失败只打印不拖垮扫描(下一轮重试); 表不存在自动建。
     try:
-        _persist_atm_iv(rows)
+        _persist_atm_iv(cur_iv)
     except Exception as _e:
         print('[期权费率] IV 历史落库失败(下轮重试):', repr(_e))
     # [2026-11-05] 当日值同步合进内存序列(同日覆盖/跨日追加), 不再回查 DB; 再刷新快照。

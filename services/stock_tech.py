@@ -100,10 +100,124 @@ DEFAULT_INSTRUMENTS = [
 # 标的 -> 数据源 映射(compute_period / 预热 / 取数入口共用)
 _SRC = {it["symbol"]: (it.get("src") or "tq") for it in DEFAULT_INSTRUMENTS}
 
+# ===================== 专业账号内存能力表 (2026-11-26) =====================
+# 需求: 启动把【未过期专业账号】载入内存(多个全存), 取数时当前账号是专业账号就用天勤
+#       原生 K 线; 没有 / 过期 / 未在线则回落腾讯 HTTP。
+# 🔴 只做白名单升级: 000001/399006 实测 trial 账号有完整 1m K 线与指数行情权限;
+#    000688(科创50)天勤合约库根本不存在, 无条件保留 tx —— 绝不拿它试探会话
+#    (无权限标的会毒化整条 TqApi 会话, 拖垮该账号所有标的)。
+_UPGRADABLE_TO_TQ = {"SSE.000001", "SZSE.399006"}
+_TX_ONLY_SYMS = {"SSE.000688"}
 
-def _is_http_src(symbol):
-    """该标的是否走 HTTP 兜底源(不走天勤)。"""
-    return _SRC.get(symbol) == "tx"
+_PRO_ACCT = {}                  # user -> {expiry, pro, role, ptype, pass}; 全部有效账号(含解密凭据)
+_PRO_ACCT_TS = 0.0
+_PRO_ACCT_LOCK = threading.Lock()
+_PRO_ACCT_TTL = 60.0            # 与 futures_db 同步账号缓存同频; 过期账号自动降级到腾讯
+
+
+def _refresh_pro_accounts(force=False):
+    """刷新账号能力表(启动时 force=True; 之后惰性 60s TTL)。失败保留旧快照。
+
+    专业口径与页面账号下拉一致: trial / 企业 / 专业 / pro / ent 且未过期。
+    monitor 角色是监控专用连接, 不参与技术分析(与 main.py 的隔离护栏一致)。
+    """
+    global _PRO_ACCT_TS
+    now_t = time.time()
+    if not force and _PRO_ACCT and (now_t - _PRO_ACCT_TS) < _PRO_ACCT_TTL:
+        return _PRO_ACCT
+    with _PRO_ACCT_LOCK:
+        if not force and _PRO_ACCT and (time.time() - _PRO_ACCT_TS) < _PRO_ACCT_TTL:
+            return _PRO_ACCT
+        try:
+            import pymysql
+            from services import futures_db
+            cfg = futures_db.DB_CONFIG
+            conn = pymysql.connect(host=cfg["host"], port=cfg["port"], user=cfg["user"],
+                                   password=cfg["password"], database=cfg["database"],
+                                   charset="utf8mb4", connect_timeout=5)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT tq_username, tq_password, product_type, expiry, role FROM tq_accounts "
+                    "WHERE status=1 AND (expiry IS NULL OR expiry > NOW()) ORDER BY id")
+                rows = cur.fetchall()
+            finally:
+                conn.close()
+            from services import stock_kline as _sk
+            now = datetime.now()          # 顶部是 from datetime import datetime
+            fresh = {}
+            for u, cipher, ptype, exp, role in rows:
+                if not u:
+                    continue
+                if str(role or "").lower() == "monitor":
+                    continue
+                pt = str(ptype or "").strip().lower()
+                expired = isinstance(exp, datetime) and exp <= now
+                pro = (not expired) and (pt == "trial" or any(
+                    k in pt for k in ("专业", "企业", "pro", "ent", "trial")))
+                fresh[str(u)] = {"expiry": exp, "pro": bool(pro),
+                                 "role": str(role or ""), "ptype": pt,
+                                 "pass": _sk._decrypt_tq(cipher) if pro else ""}
+            _PRO_ACCT.clear()
+            _PRO_ACCT.update(fresh)
+            _PRO_ACCT_TS = time.time()
+        except Exception as e:
+            print("[技术分析] 专业账号能力表刷新失败: %s" % e, flush=True)
+    return _PRO_ACCT
+
+
+def _is_pro_account(user):
+    """该账号是否为未过期的专业账号(只读内存表, 不碰 DB/网络)。"""
+    if not user:
+        return False
+    _refresh_pro_accounts()
+    with _PRO_ACCT_LOCK:
+        info = _PRO_ACCT.get(str(user))
+        return bool(info and info.get("pro"))
+
+
+def _ensure_pro_slots():
+    """启动期为【未过期专业账号】各预建一条独立天勤连接(多账号全建)。
+
+    get_slot 以 user:pass 为 key, 已存在的连接直接复用, 不会重复建导致同账号被踢。
+    刚建时状态为 init, 连接线程起来后转 online; 在此之前该账号仍回落腾讯, 不阻塞页面。
+    """
+    if _MAKE_SLOT is None:
+        return 0
+    with _PRO_ACCT_LOCK:
+        pros = [(u, dict(v)) for u, v in _PRO_ACCT.items()
+                if v.get("pro") and v.get("pass")]
+    built = 0
+    for u, info in pros:
+        try:
+            if _MAKE_SLOT(u, info["pass"]) is not None:
+                built += 1
+                print("[技术分析] 专业账号 %s 已预建行情连接" % u, flush=True)
+        except Exception as e:
+            print("[技术分析] 专业账号 %s 预建连接失败: %s" % (u, e), flush=True)
+    return built
+
+
+def _source_sig(symbol, slot=None):
+    """缓存键里的源签名: 同一标的专业账号(tq)与普通账号(tx)必须隔离两份缓存。"""
+    return "tq" if not _is_http_src(symbol, slot) else "tx"
+
+
+def _is_http_src(symbol, slot=None):
+    """该标的当前是否走 HTTP(腾讯)兜底源。
+
+    静态 tx 标的(候选指数等)恒定走腾讯; 白名单里 000001/399006 则在当前 Slot
+    是未过期专业账号时升级为天勤原生源(顺带消除腾讯 m1 覆盖层的成交量口径误差)。
+    slot 未就绪 / 无账号 / 普通账号 → 一律腾讯。
+    """
+    src = _SRC.get(symbol, "tq")
+    if src != "tx" or symbol in _TX_ONLY_SYMS:
+        return src == "tx"
+    if symbol not in _UPGRADABLE_TO_TQ:
+        return True
+    if slot is None or getattr(slot, "status", "") != "online":
+        return True
+    return not _is_pro_account(getattr(slot, "tq_user", ""))
 
 
 def _live_price(slot, symbol):
@@ -114,7 +228,7 @@ def _live_price(slot, symbol):
     tx 源: 腾讯 qt 实时报价接口(2s 缓存兜底)。
     本函数只取价、不做任何重计算, 专门用于保证"核心基本数据"永远新鲜。
     """
-    if _is_http_src(symbol):
+    if _is_http_src(symbol, slot):
         try:
             # 非阻塞(2026-10-23): 任意 age 先返缓存+后台刷新, 绝不在请求路径同步打腾讯 HTTP。
             # 原同步取价即使缓存命中也要 ~0.5s(每次新建 TCP+TLS), 达不到毫秒级; 指数报价 ~3s
@@ -138,6 +252,133 @@ def _live_price(slot, symbol):
         return last, (pre if (pre is not None and pre > 0) else None)
     except Exception:
         return None, None
+
+
+def _live_vol_oi(slot, symbol, res):
+    """当前柱【实时成交量】与【实时持仓量】 — 与价格同源, 每拍更新。
+
+    2026-11-24 破除"量 30s 才跳"的根因: 不碰 _CACHE_TTL(30s 是防 GIL 爆炸的铁律),
+    只仿照 _live_price 对两个字段做实时覆盖 ——
+      tx 源: qt 快照的【当日累计量】 - res["day_vol_base"](当日除当前柱外的柱量合计) = 当前柱实时量;
+      tq 源: quote.volume 同理差分, quote.open_interest 是存量直接取(持仓量不需要差分)。
+    实测腾讯累计量与当日全部分钟柱 volume 之和逐值相等, 故差分稳定且不会在分钟边界乱跳
+    (直接读上游"当前柱"会在 11:29/11:30 之间来回抖, 累计差分天然单调)。
+    拿不到任何实时值时返回 (None, None), 调用方保留缓存原值 —— 绝不退回 0 造成误显示。
+    """
+    base = res.get("day_vol_base")
+    if _is_http_src(symbol, slot):
+        try:
+            cum = tx_kline.fetch_cum_volume(symbol)
+            if cum is not None and base is not None and cum >= 0:
+                return _round(max(0.0, cum - base), 0), None
+        except Exception:
+            pass
+        return None, None
+    if slot is None or getattr(slot, "client", None) is None:
+        return None, None
+    try:
+        q = slot.client.get_quote(symbol)      # 只读推送缓存, 零往返
+        if q is None:
+            return None, None
+        vol = None
+        try:
+            cum = float(getattr(q, "volume", None))
+            if base is not None and cum >= 0:
+                vol = _round(max(0.0, cum - base), 0)
+        except (TypeError, ValueError):
+            pass
+        oi = None
+        try:
+            _o = float(getattr(q, "open_interest", None))
+            if _o > 0:
+                oi = _round(_o, 0)
+        except (TypeError, ValueError):
+            pass
+        return vol, oi
+    except Exception:
+        return None, None
+
+# 2026-11-24 成交量突增预警(仅四指数标的): 方案A = 用 1m K线聚合"上一轮柱在当前进度点的
+#   真实累计量", 与当前实时量比, 超用户设的百分比 -> 前端对应周期格打红★ + 专属音效。
+#   🔴 不用方案B(上一轮总量/周期×进度比例): 柱内成交量分布极不均匀(开盘放量), 线性预估会
+#      系统性低估早期进度 -> 正常量也误报。
+#   🔴 本函数只在 compute_period 的【30s 重算路径】调用(1m 数据已在 tx/tq 缓存, 零新增 HTTP);
+#      请求路径只读算好的 vol_prev 数字, 一行 pandas 都不碰 —— 守住防 GIL 爆炸铁律。
+_VOL_ALERT_SYMS = {"SSE.000001", "SSE.000016", "SSE.000300", "SSE.000852"}
+
+
+def _calc_vol_prev(slot, symbol, key, dur, last_bar_dt=None):
+    """上一轮柱在"当前进度点"的真实累计成交量(方案A)。返回数值或 None。
+
+    🔴 1m K线时间戳是【柱起点】语义, 且上游会多带一根"未来柱"(now=14:20 时 5m 最后柱
+       标记 14:25)。所以不能用 last_bar_dt 定位当前柱 —— 用 now 找最后一根 dt<=now 的
+       1m 柱(=当前分钟), 再从它反推所在周期柱的起点, 才是真实进度。
+    对齐口径(用户 11-24 确认): 当前 9:07(5m 柱起点 9:05, 进度 2 分钟) -> 取上一轮柱
+      9:00~9:05 内前 2 根 1m 柱(9:00/9:01)的累计量, 与当前柱量比。
+    """
+    if symbol not in _VOL_ALERT_SYMS:
+        return None
+    try:
+        if _is_http_src(symbol, slot):
+            m1 = tx_kline.fetch_df(symbol, "1m", 320)
+        else:
+            m1, _ = futures_kline._fetch_kline_df(slot, symbol, 60, 320)
+        if m1 is None or m1.empty:
+            return None
+        m1 = m1.copy()
+        m1["_dt"] = pd.to_datetime(m1["datetime"], errors="coerce")
+        now = pd.Timestamp(datetime.datetime.now())
+
+        # 今日已完成的 1m 柱(时间戳 <= now), 去掉上游那根未来柱
+        cur = m1[m1["_dt"] <= now]
+        if cur.empty:
+            return None
+        cur_min = cur["_dt"].iloc[-1]          # 当前分钟柱起点, 如 14:20
+
+        if key == "day":
+            # 日线: 今日已有 1m 柱数 N -> 取上一交易日的前 N 根 1m 柱累计(同进度)
+            today = now.date()
+            td = cur[cur["_dt"].dt.date == today]
+            N = len(td)
+            hist = m1[m1["_dt"].dt.date < today]
+            if N <= 0 or hist.empty:
+                return None
+            pday = hist["_dt"].dt.date.max()
+            prev = hist[hist["_dt"].dt.date == pday].head(N)
+            return _round(float(prev["volume"].astype(float).sum()), 0) if not prev.empty else None
+
+        # 分钟周期: 当前柱起点 = 当前分钟按 dur 对齐(用交易分钟内序号, 避开午休);
+        #   用"该标的 1m 序列中当前分钟之前、属于同一周期桶的柱"来定位更稳, 但这里直接用
+        #   dt 的分钟数 floor 到 dur —— 对 1m/5m/15m/30m/60m 在连续交易时段内成立,
+        #   午休跨界(11:30~13:00)时 hour*60 不连续, 仅影响跨午休那一根, 可接受。
+        total_min = cur_min.hour * 60 + cur_min.minute
+        span_min = int(dur // 60)
+        bucket = (total_min // span_min) * span_min       # 当前柱起点(分钟数)
+        cur_start = cur_min - datetime.timedelta(minutes=total_min - bucket)
+        elapsed_min = (cur_min - cur_start).total_seconds() / 60.0  # 已走完整分钟数
+        prev_start = cur_start - datetime.timedelta(seconds=dur)
+
+        if key == "1m":
+            # 1m 柱内无更细粒度: 用上一根完整 1m 柱量 × (已走秒/60)
+            prevrow = m1[m1["_dt"] < cur_min]
+            if prevrow.empty:
+                return None
+            v = float(prevrow["volume"].astype(float).iloc[-1])
+            secs = (now - cur_min).total_seconds()
+            return _round(v * min(1.0, max(0.0, secs) / 60.0), 0)
+
+        prog = int(elapsed_min)                            # 当前柱已走完整分钟数
+        if prog <= 0:
+            return None
+        # 上一轮柱内前 prog 根 1m 柱的累计量
+        cut = prev_start + datetime.timedelta(minutes=prog)
+        sel = m1[(m1["_dt"] >= prev_start) & (m1["_dt"] < cut)]
+        if sel.empty:
+            return None
+        return _round(float(sel["volume"].astype(float).sum()), 0)
+    except Exception:
+        return None
+
 
 # 计算缓存 (symbol|period|ma|neckline_levels -> (ts, payload)), 只缓存【重计算】(MA/BOLL/MACD/
 # 形态/背离…); "最新价/前收/涨跌"不依赖它, 每轮请求都从推送报价单独覆盖(见 compute_instrument)。
@@ -376,7 +617,7 @@ def _warm_slot_klines(slot, instruments):
     ok = 0
     for inst in instruments:
         sym = inst["symbol"]
-        if _is_http_src(sym):
+        if _is_http_src(sym, slot):
             continue
         for _key, _label, dur, cnt in TECH_PERIODS:
             try:
@@ -419,22 +660,23 @@ def _active_warm_users():
     return online
 
 
-def _is_default_cached(symbol):
+def _is_default_cached(symbol, slot=None):
     """默认参数(ma=2,10,20,60 + 空颈线/预设/自定义 + 默认阈值 + INDC 默认指标)下, 该标的日线周期是否已热。
     以 day 周期默认键为代理: 一次 compute_instrument 会把全部 6 周期都写缓存, 故 day 热≈全热。
     天勤源标的返回 False(它的就绪判定依赖 K 线对象, 不走此代理, 由 worker 自行等)。
-    键必须与 compute_instrument 的 8 段拼法完全一致(且对齐前端默认请求), 否则命中不到 → 误判"冷"。"""
-    if not _is_http_src(symbol):
+    键必须与 compute_instrument 的 9 段拼法完全一致(末段=源签名, 对齐前端默认请求), 否则命中不到 → 误判"冷"。"""
+    if not _is_http_src(symbol, slot):
         return False
     # 默认参数键(对齐前端 MAP=2,10,20,60 与 INDC 默认值; 与 _preload_worker 预热同一套):
-    #   symbol|周期|MA|颈线|预设|阈值签名|自定义签名|指标签名
+    #   symbol|周期|MA|颈线|预设|阈值签名|自定义签名|指标签名|源签名
     _thr_sig = ";".join("%s:%s,%s" % (k, v[0], v[1])
                         for k, v in sorted((parse_thresholds("") or {}).items()))
     _cust_sig = ";".join("%s:%s" % ((it or {}).get("name", ""), (it or {}).get("value", ""))
                          for it in [])
     _ind_sig = ind_params_from_args(_PRELOAD_DFLT_IND).get("sig", "")
-    _k = "%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, "day", ",".join(map(str, _PRELOAD_DFLT_MA)),
-                                      "", "", _thr_sig, _cust_sig, _ind_sig)
+    _k = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, "day", ",".join(map(str, _PRELOAD_DFLT_MA)),
+                                         "", "", _thr_sig, _cust_sig, _ind_sig,
+                                         _source_sig(symbol, slot))
     with _CACHE_LOCK:
         return _CACHE.get(_k) is not None
 
@@ -583,7 +825,7 @@ def _preload_source_sig(sym, slot):
     重算(省CPU)。活跃标的数据一动(日线形成_bar 的收盘/成交量变)即判定为变化->重算(往往比
     300s更及时); 休眠标/午休跳过的是'重算一份相同数据', 数据值本身不变 -> 不影响任何数据速度。
     """
-    if _is_http_src(sym) or slot is None:
+    if _is_http_src(sym, slot) or slot is None:
         return None
     try:
         from services import futures_kline as _fk
@@ -708,7 +950,7 @@ def _preload_worker():
             # 天勤源: 先做"扫描账号"K 线就绪预检(避免缓存空值); 但即便扫描账号未就绪也不跳过整标 ——
             # 仍暖其余在线账号会话, 并用能成功的账号兜底补算缓存(见下), 避免某账号瞬时不就绪把整标冷挂。
             _scan_ok = True
-            if not _is_http_src(sym):
+            if not _is_http_src(sym, slot):
                 from services import futures_kline as _fk
                 if _day is not None:
                     src_dur, src_cnt = _fk.kline_source_spec(sym, _day[2], _day[3])
@@ -755,7 +997,7 @@ def _preload_worker():
             # 首次打开技术分析都秒出, 不再冷订阅天勤 K 线(实测 zcm 会话冷订阅 8.5s)。
             # 注意: 不能改用 compute_instrument 代劳, 它会按账号无关缓存短路返回、暖不到会话。
             _warmed = 0
-            if not _is_http_src(sym):
+            if not _is_http_src(sym, slot):
                 for wslot in _warm_slots:
                     if wslot is slot:
                         continue  # 扫描账号已由上面 compute + main.startup_poll 暖过
@@ -2105,7 +2347,7 @@ def compute_period(slot, symbol, period_key, label, duration, count,
     ip = ind_params or DEFAULT_IND_PARAMS
     _tf0 = time.perf_counter()
     try:
-        if _is_http_src(symbol):
+        if _is_http_src(symbol, slot):
             # HTTP 兜底源(腾讯): 天勤不存在/无权限的标的走这里, 不碰 AccountSlot, slot 可为 None
             df = tx_kline.fetch_df(symbol, period_key, count)
         elif period_key == "60m" and futures_kline.uses_ashare_60m_sessions(symbol):
@@ -2133,6 +2375,37 @@ def compute_period(slot, symbol, period_key, label, duration, count,
     l = df["low"].astype(float).tolist()
     c = df["close"].astype(float).tolist()
     v = df["volume"].astype(float).tolist()
+    # 2026-11-24 实时量差分基线: 当日【除最后一根(当前柱)外】的柱量合计。
+    # 实证: 报价快照的当日累计量 == 当日全部柱 volume 之和(逐值相等),
+    #   故 当前柱实时量 = 当日累计量(每拍实时) - 本基线(30s 重算一次), 零新增 HTTP。
+    # 只在重算路径算这一次, 请求路径只读数字, 不碰 pandas —— 守住 30s TTL 防 GIL 爆炸。
+    day_vol_base = None
+    try:
+        _today = datetime.now().date()
+        if _is_http_src(symbol, slot):
+            # 🔴 1m 原 count=90 只覆盖最近 90 根, 而当日仅上午就有 121 根 —— 直接用 df 会把
+            #   早盘量漏出基线, 差分虚高到 1.7 亿(实锤)。这里单独取当日全量 1m(320 根,
+            #   tx 已有 2s 缓存 + prefetch, 零新增 HTTP); 其它周期 90 根已覆盖当日全部柱。
+            _bdf = tx_kline.fetch_df(symbol, "1m", 320) if period_key == "1m" else df
+            if _bdf is not None and not _bdf.empty:
+                _mask = pd.to_datetime(_bdf["datetime"], errors="coerce").dt.date == _today
+                if bool(_mask.any()):
+                    day_vol_base = float(_bdf.loc[_mask, "volume"].astype(float).iloc[:-1].sum())
+        else:
+            _mask = futures_kline._dt_local(df["datetime"]).dt.date == _today
+            if bool(_mask.any()):
+                day_vol_base = float(df.loc[_mask, "volume"].astype(float).iloc[:-1].sum())
+    except Exception:
+        day_vol_base = None
+    # 2026-11-24 新增"持仓量"行: 天勤 K 线带 open_interest(close_oi/open_oi)列即取最后一根;
+    #   tx HTTP 源(指数)无持仓量 -> None, 前端显示 "—"。不参与任何指标计算, 仅展示。
+    oi_last = None
+    if "open_interest" in df.columns:
+        try:
+            _oiv = float(df["open_interest"].iloc[-1])
+            oi_last = _round(_oiv, 2) if _oiv > 0 else None
+        except Exception:
+            oi_last = None
 
     cur = c[-1]
     prev = c[-2] if len(c) >= 2 else c[-1]
@@ -2401,6 +2674,8 @@ def compute_period(slot, symbol, period_key, label, duration, count,
                                cur, atr14=_atr14, dates=_dlabels, level_series=level_series)
 
     _lbdt = _last_bar_dt(df)
+    # 2026-11-24 成交量突增预警基准(仅四指数标的): 30s 重算路径算一次, 请求路径只读数字。
+    _vp = _calc_vol_prev(slot, symbol, period_key, duration, _lbdt) if _lbdt is not None else None
     return {
         "label": label,
         # [2026-10-22] 本周期数据里【最新一根K线】的北京时间(naive datetime 字符串)。
@@ -2440,6 +2715,9 @@ def compute_period(slot, symbol, period_key, label, duration, count,
         "shapes": shapes,
         "shape_notes": _shape_notes,   # {形态名: "左峰 09-01 14:00 3442.48 → ..."} 供 chip 的 title
         "volume": vol_last,
+        "open_interest": oi_last,
+        "vol_prev": _vp,                # 成交量突增预警基准: 上一轮柱同进度的真实累计量(四指数标的)
+        "day_vol_base": day_vol_base,   # 实时量差分基线(当日除当前柱外的柱量合计), 仅供请求路径覆盖 volume
         "vol_ratio": vol_ratio,
         "preset": [_round(x) for x in preset_points],
         "thr": _thr_block(user_thresholds, {
@@ -2842,7 +3120,7 @@ def compute_instrument(slot, symbol, name, user_ma_periods, neckline_levels, pre
     # 自定义价位也要进缓存键: 用户改了自选价位/名称必须触发重算(否则命中旧缓存看不到变化)
     _cust_sig = ";".join("%s:%s" % ((it or {}).get("name", ""), (it or {}).get("value", ""))
                          for it in (custom_levels or []) if isinstance(it, dict))
-    if _is_http_src(symbol):
+    if _is_http_src(symbol, slot):
         # HTTP 源: 先并发把 6 个周期的 K 线一次拉齐(单周期 HTTP ~120ms, 串行要 700ms+,
         # 拖慢整屏 0.5s 轮询); 之后各周期 compute_period 直接命中缓存。
         tx_kline.prefetch(symbol, {k: c for k, _, _, c in TECH_PERIODS})
@@ -2865,10 +3143,12 @@ def compute_instrument(slot, symbol, name, user_ma_periods, neckline_levels, pre
                             and not custom_levels and not (user_thresholds or {})
                             and _ind_sig == _dflt_ind_sig)
     for key, label, dur, cnt in TECH_PERIODS:
-        cache_key = "%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, key, ",".join(map(str, user_ma_periods)),
-                                                ",".join(map(str, neckline_levels[:6])),
-                                                ",".join(map(str, preset_points)), _thr_sig, _cust_sig,
-                                                _ind_sig)
+        # 末段=源签名: 专业账号走天勤原生 1m, 普通账号走腾讯; 两份缓存必须隔离,
+        # 否则一个用户切账号会读到另一口径的成交量(1m 5 倍误差的来源)。
+        cache_key = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % (symbol, key, ",".join(map(str, user_ma_periods)),
+                                                   ",".join(map(str, neckline_levels[:6])),
+                                                   ",".join(map(str, preset_points)), _thr_sig, _cust_sig,
+                                                   _ind_sig, _source_sig(symbol, slot))
         with _CACHE_LOCK:
             hit = _CACHE.get(cache_key)
         if hit is not None:
@@ -2892,14 +3172,25 @@ def compute_instrument(slot, symbol, name, user_ma_periods, neckline_levels, pre
                                user_thresholds, cache_key, custom_levels, ip)
             continue
         # 实时价覆盖(copy-on-write: dict(res) 生成新对象, 不污染缓存里的那份)
+        if isinstance(res, dict) and not res.get("error"):
+            res = dict(res)          # 即使无实时价也先复制, 保证下面的量字段覆盖不污染缓存
         if live_last is not None and isinstance(res, dict) and not res.get("error"):
-            res = dict(res)
             res["last"] = live_last
             _p = live_prev if live_prev is not None else res.get("pre_close")
             if _p:
                 res["pre_close"] = _p
                 res["change"] = _round(live_last - _p)
                 res["change_pct"] = round((live_last - _p) / _p * 100, 2)
+        # 2026-11-24 量/持仓量实时覆盖: 与价格同源每拍更新, 指标仍走 30s 缓存(_CACHE_TTL 不动)
+        if isinstance(res, dict) and not res.get("error"):
+            try:
+                _lv, _loi = _live_vol_oi(slot, symbol, res)
+                if _lv is not None:
+                    res["volume"] = _lv
+                if _loi is not None:
+                    res["open_interest"] = _loi
+            except Exception:
+                pass
         out["periods"][key] = res
     return out
 
@@ -3260,7 +3551,7 @@ def api_tech_data():
     slot = _get_slot_for_scan((request.args.get("acct", "") or "").strip())
     used_acct = getattr(slot, "tq_user", "") if slot is not None else ""
     # HTTP 兜底源标的(如科创50)不依赖天勤账号, 无 Slot 也照常出数
-    if slot is None and not _is_http_src(symbol):
+    if slot is None and not _is_http_src(symbol, slot):
         return jsonify({"ok": False, "error": "行情账号未就绪"}), 503
 
     # 标记"用户请求活跃": 预加载 worker 看到 _USER_REQ_ACTIVE>0 就多让路, 打开页面期间绝不饿死前端
@@ -3269,7 +3560,7 @@ def api_tech_data():
     _cold_marked = False
     try:
         # 冷标的(尚未热)标记到 _USER_COLD, 让预加载 worker 跳过同标的双算抢 GIL(尤其天勤源 18s 冷算)
-        if not _is_default_cached(symbol):
+        if not _is_default_cached(symbol, slot):
             with _USER_REQ_LOCK:
                 if symbol not in _USER_COLD:
                     _USER_COLD.add(symbol)
@@ -4070,7 +4361,10 @@ _SEC_JS = """
       // 跳空已移入价位模块(支撑/压力), 此处不再重复
       // 形态/成交量 保留全部周期列(2026-09-23 二改, 用户要求"不要改")
       html+=row('形态',patternChips,null,true);
-      html+=row('成交量',function(pe){ return fmt(pe.volume,0); },null,true);
+      // 2026-11-24 成交量突增预警: 命中时格内加红★(volCell), 四指数标的按各周期阈值判定。
+      html+=row('成交量',function(pe,k){ return volCell(pe,k,d.symbol); },null,true);
+      // 2026-11-24 用户改口: 持仓量行去掉(指数无持仓量/客户要的是文华CCL推算指标, 非真实OPI)。
+      //   后端 pe.open_interest 字段保留(无害, 备查), 仅不再渲染该行。
       // [2026-10-10] VR 行按客户要求【整行隐藏】(量比在本页无方向含义, 且与成交量行信息重叠)。
       //   如需恢复, 把下面这行改成 html+=row('VR',function(pe){ return thrWDay(pe,'vr',fmt(pe.vol_ratio,2),null); },'vr');
       // PSY: 只判日线; 正常白, 做多红/做空绿(方向取后端 psy_dir, 与用户可配阈值无关)。
@@ -4096,13 +4390,135 @@ _SEC_JS = """
       return '<div class="lvlzone" ondblclick="lvlToggle(event)"></div>';
     }
     function buildSections(d,pkeys,plabels,dropLab,blankBar){
-      // blankBar(true=多标的页): 中间那行【不放 ＋/⚙】, 换成空白双击热区 lvlZone()
-      //   —— 热区大且在屏幕中间, 双击同样开自选价位浮层(2026-09-18 二改)。
-      //   单标的页不传该参 -> 仍旧渲染 lvlBar(), 中间那组按钮行为完全不变。
-      return '<div class="sec sec-pres">'+buildLevelSection(d,pkeys,plabels,'pres',false,dropLab)+(blankBar?lvlZone():lvlBar())+'</div>'
+      // 🔴 2026-11-24 用户要求: 压力/支撑之间那一行(多标的页=空白双击热区 lvlZone(),
+      //   单标的页=＋/⚙ 按钮条 lvlBar())【整行移除】; 设置入口统一放页面顶部按钮:
+      //   多标的页 topbar 加 ＋(自选价位), 单标的页顶部 settings 已有 ＋ 并补 ⚙(指标参数)。
+      //   blankBar 参数保留仅为兼容旧调用, 不再影响布局; lvlZone/lvlBar 函数保留但不再渲染。
+      return '<div class="sec sec-pres">'+buildLevelSection(d,pkeys,plabels,'pres',false,dropLab)+'</div>'
            + '<div class="sec sec-sup">'+buildLevelSection(d,pkeys,plabels,'sup',true,dropLab)+'</div>'
            + '<div class="sec sec-ind">'+buildIndicatorSection(d,pkeys,plabels,true,dropLab,true)+'</div>';
     }
+"""
+
+# 2026-11-24 成交量突增预警前端(仅四指数标的): 阈值设置浮层 + 成交量格红★ + 专属音效。
+# 阈值结构 localStorage['techVolAlert'] = {sym:{'5m':百分比数值,...}}, 空/0=不预警。
+# 基准来自后端 pe.vol_prev(上一轮柱同进度真实累计量, 方案A), 当前量 pe.volume(实时覆盖)。
+_VOLALERT_JS = r"""
+    var VOLA_SYMS=[['SSE.000001','上证指数'],['SSE.000016','上证50'],['SSE.000300','沪深300'],['SSE.000852','中证1000']];
+    var VOLA_KEYS=[['1m','1分'],['5m','5分'],['15m','15分'],['30m','30分'],['60m','60分'],['day','日线']];
+    var VOLA=(function(){ var o={}; try{ o=JSON.parse(localStorage.getItem('techVolAlert')||'{}')||{}; }catch(e){ o={}; } return o; })();
+    function volaSave(){ try{ localStorage.setItem('techVolAlert',JSON.stringify(VOLA)); }catch(e){} }
+    function volaPct(sym,k){ var s=VOLA[sym]; if(!s) return null; var v=Number(s[k]); return (v&&v>0)?v:null; }
+    // 该格是否命中预警: 当前量 > 基准×(1+阈值%); 基准/当前量缺一不可
+    function volaHit(pe,sym,k){
+      var pct=volaPct(sym,k); if(pct==null||!pe||pe.error) return false;
+      var base=pe.vol_prev, cur=pe.volume;
+      if(base==null||cur==null||base<=0||cur<=0) return false;
+      return cur > base*(1+pct/100);
+    }
+    // 成交量单元格: 数值 + 命中时红色★(title 说明对比基准与阈值)
+    function volCell(pe,k,sym){
+      var txt=(pe&&pe.volume!=null)?fmt(pe.volume,0):'—';
+      if(volaHit(pe,sym,k)){
+        var pct=volaPct(sym,k), base=pe.vol_prev;
+        var tip='成交量突增：当前 '+fmt(pe.volume,0)+' > 上一轮同期 '+fmt(base,0)+' × (1+'+pct+'%)';
+        return txt+' <span class="volstar" title="'+volaEsc(tip)+'">★</span>';
+      }
+      return txt;
+    }
+    function volaEsc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+    // ==== 顶部设置浮层 ====
+    var _volaOpen=false;
+    function volaToggle(ev){
+      if(typeof lvlToggle==='function'){}
+      _volaOpen=!_volaOpen;
+      if(!_volaOpen){ var p=document.getElementById('volPanel'); if(p) p.style.display='none'; return; }
+      volaRender(ev&&ev.currentTarget);
+    }
+    function volaPlace(el,r){
+      if(!el||!r) return;
+      var w=el.offsetWidth||300,h=el.offsetHeight||260;
+      el.style.left=Math.max(8,Math.min(r.left,window.innerWidth-w-10))+'px';
+      var top=r.bottom+6; if(top+h>window.innerHeight-8) top=Math.max(8,r.top-h-6);
+      el.style.top=top+'px';
+    }
+    function volaRender(anchor){
+      var el=document.getElementById('volPanel'); if(!el) return;
+      var h='<div class="vola-hd">成交量突增预警设置 <span class="vola-x" onclick="volaToggle()">×</span></div>'
+            +'<div class="vola-tip">仅四个指数标的生效；填百分比，留空=关闭。当前量 > 上一轮同一进度点的真实量 ×(1+阈值) 时，该周期格标红★并响铃。</div>'
+            +'<table class="vola-tb"><thead><tr><th>标的</th>';
+      VOLA_KEYS.forEach(function(k){ h+='<th>'+k[1]+'</th>'; });
+      h+='</tr></thead><tbody>';
+      VOLA_SYMS.forEach(function(s){
+        h+='<tr><td class="vola-sym">'+s[1]+'</td>';
+        VOLA_KEYS.forEach(function(k){
+          var v=(VOLA[s[0]]&&VOLA[s[0]][k[0]]!=null)?VOLA[s[0]][k[0]]:'';
+          h+='<td><input type="number" min="1" step="1" placeholder="—" value="'+volaEsc(v)+'" '
+             +'onchange="volaSet(\''+s[0]+'\',\''+k[0]+'\',this.value)" title="'+s[1]+' '+k[1]+'：超过百分比预警"></td>';
+        });
+        h+='</tr>';
+      });
+      h+='</tbody></table><div class="vola-ft"><button onclick="volaMuteToggle()" id="volaMuteBtn">'+(VOLA_MUTE?'🔕 音效已关':'🔔 音效开启')+'</button> '
+         +'<button onclick="volaTest()">试听</button> '
+         +'<button onclick="volaCloseApply()">关闭并应用</button></div>';
+      el.innerHTML=h; el.style.display='block';
+      if(anchor&&anchor.getBoundingClientRect) volaPlace(el,anchor.getBoundingClientRect());
+      else volaPlace(el,{left:window.innerWidth/2-160,bottom:80});
+    }
+    function volaSet(sym,k,v){
+      if(!VOLA[sym]) VOLA[sym]={};
+      if(v===''||isNaN(Number(v))||Number(v)<=0) delete VOLA[sym][k];
+      else VOLA[sym][k]=Number(v);
+      volaSave();
+      if(typeof loadAll==='function') loadAll(); else if(typeof loadData==='function') loadData();
+    }
+    function volaCloseApply(){ _volaOpen=false; var p=document.getElementById('volPanel'); if(p) p.style.display='none';
+      if(typeof loadAll==='function') loadAll(); else if(typeof loadData==='function') loadData(); }
+    // ==== 专属音效: 两声短促方波(区别于形态预警的 880Hz 三声正弦) ====
+    var VOLA_MUTE=(function(){ try{ return localStorage.getItem('techVolAlertMute')==='1'; }catch(e){ return false; } })();
+    var _volaCtx=null;
+    function volaAudio(){ if(VOLA_MUTE) return null; try{ if(!_volaCtx){ var AC=window.AudioContext||window.webkitAudioContext; if(!AC) return null; _volaCtx=new AC(); }
+        if(_volaCtx.state==='suspended') _volaCtx.resume(); return _volaCtx; }catch(e){ return null; } }
+    function volaPlay(){
+      if(VOLA_MUTE||document.hidden) return;
+      var ctx=volaAudio(); if(!ctx||ctx.state!=='running') return;
+      [0,0.16].forEach(function(t){
+        var o=ctx.createOscillator(),g=ctx.createGain();
+        o.type='square'; o.frequency.value=1320;
+        var st=ctx.currentTime+t;
+        g.gain.setValueAtTime(0.0001,st);
+        g.gain.exponentialRampToValueAtTime(0.18,st+0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001,st+0.12);
+        o.connect(g); g.connect(ctx.destination); o.start(st); o.stop(st+0.13);
+      });
+    }
+    function volaTest(){ var m=VOLA_MUTE; VOLA_MUTE=false; volaPlay(); VOLA_MUTE=m; }
+    function volaMuteToggle(){ VOLA_MUTE=!VOLA_MUTE; try{ localStorage.setItem('techVolAlertMute',VOLA_MUTE?'1':'0'); }catch(e){}
+      var b=document.getElementById('volaMuteBtn'); if(b) b.textContent=VOLA_MUTE?'🔕 音效已关':'🔔 音效开启'; }
+    // ==== 轮询检测: 对四标的六周期, 命中状态由 false->true 才响(冷却 + 首拍静默) ====
+    var _volaPrev={}, _volaBorn=Date.now(), _volaLast=0, VOLA_COOL=6000, VOLA_BOOT=15000;
+    function volaCheck(dataMap){
+      // [2026-11-25] 闭市静默: 后端收盘后仍会重算成交量(None->有值等抖动), 命中状态
+      //   false->true 翻转会在 15:00 后误响。_mktTrading 与后端 _astock_trading_now 同口径。
+      //   闭市时照常刷新基线(避免开市首拍基线陈旧误报), 但不触发响铃。
+      var _closed=(typeof _mktTrading!=='undefined' && _mktTrading===false);
+      if(Date.now()-_volaBorn<VOLA_BOOT || _closed) { // 首拍/闭市只记基线不响
+        VOLA_SYMS.forEach(function(s){ var d=dataMap[s[0]]; if(!d||!d.periods) return;
+          VOLA_KEYS.forEach(function(k){ _volaPrev[s[0]+'|'+k[0]]=volaHit(d.periods[k[0]],s[0],k[0]); }); });
+        return;
+      }
+      var fresh=false;
+      VOLA_SYMS.forEach(function(s){ var d=dataMap[s[0]]; if(!d||!d.periods) return;
+        VOLA_KEYS.forEach(function(k){ var id=s[0]+'|'+k[0], hit=volaHit(d.periods[k[0]],s[0],k[0]);
+          if(hit && !_volaPrev[id]) fresh=true;
+          _volaPrev[id]=hit;
+        }); });
+      if(fresh && Date.now()-_volaLast>=VOLA_COOL){ _volaLast=Date.now(); volaPlay(); }
+    }
+    document.addEventListener('pointerdown',function(){ // 首次手势解锁音频(autoplay 策略)
+      try{ if(!_volaCtx&&!VOLA_MUTE){ var AC=window.AudioContext||window.webkitAudioContext; if(AC) _volaCtx=new AC(); }
+           if(_volaCtx&&_volaCtx.state==='suspended') _volaCtx.resume(); }catch(e){}
+    });
 """
 
 _ACCT_JS = """
@@ -4249,6 +4665,19 @@ def tech_page():
     .lvlbtn{border:1px dashed var(--border);border-radius:6px;padding:4px 12px;color:var(--muted);cursor:pointer;white-space:nowrap}
     .lvlbtn:hover{color:var(--accent);border-color:var(--accent)}
     #lvlPanel,#indPanel{position:fixed;z-index:1200;display:none;box-shadow:0 10px 28px rgba(0,0,0,.35)}
+    /* 2026-11-24 成交量突增预警: 红★ + 阈值设置浮层 */
+    .volstar{color:#e00;font-weight:700;font-size:15px;cursor:help;text-shadow:0 0 2px rgba(255,0,0,.3)}
+    #volPanel{position:fixed;z-index:1250;display:none;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;box-shadow:0 10px 28px rgba(0,0,0,.35);min-width:430px}
+    .vola-hd{font-weight:600;font-size:14px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
+    .vola-x{cursor:pointer;color:var(--muted);font-size:18px;line-height:1}
+    .vola-tip{color:var(--muted);font-size:12px;line-height:1.5;margin-bottom:8px;max-width:520px}
+    .vola-tb{width:100%;border-collapse:collapse;font-size:12px}
+    .vola-tb th,.vola-tb td{border:1px solid var(--border);padding:4px 5px;text-align:center}
+    .vola-tb th{color:var(--muted);font-weight:500}
+    .vola-sym{text-align:left;white-space:nowrap}
+    .vola-tb input{width:56px;text-align:center;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:inherit}
+    .vola-ft{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+    .vola-ft button{cursor:pointer}
     .iplb{color:var(--muted);display:inline-block;width:62px}
     .ipn{width:46px;text-align:center;padding:3px 4px;font-size:12px}
     .iph{font-size:11px;margin-left:6px}
@@ -4283,6 +4712,9 @@ def tech_page():
     doc += '<div class="settings">'
     doc += '<span><label>MA</label><input id="maInput" style="width:150px" value="5,10,20,60" title="逗号分隔，如 5,10,20,60" onchange="try{_offPause=false;loadData();}catch(e){}"></span>'
     doc += '<span class="lvlbtn" onclick="lvlToggle(event)" title="勾选/取消 预设点位，或添加自定义价位（勾选后才在压力/支撑表中显示）">＋</span>'
+    # 2026-11-24: 中间那行按钮条已移除, 指标参数 ⚙ 入口补到顶部设置行
+    doc += '<span class="lvlbtn indbtn" onclick="indToggle(event)" title="MACD / KDJ / BOLL / RSI 参数，以及 BOLL 显示哪条轨">⚙</span>'
+    doc += '<span class="lvlbtn" onclick="volaToggle(event)" title="成交量突增预警：四指数按周期设置百分比阈值，命中标红★并响铃">📈 量警</span>'
     doc += '<span class="muted" title="点击表格中的 VR / PSY / RSI / KDJ 指标名可单独填写阈值">阈值：点击指标名填写</span>'
     doc += '<button onclick="loadData()">应用</button>'
     doc += '<span class="muted">三模块：上=压力(绿) / 中=支撑(红) / 下=指标 · <span style="color:var(--amber)">●</span>刚进入压力或支撑的那一拍标黄</span>'
@@ -4292,6 +4724,7 @@ def tech_page():
     doc += '<div id="tbl"></div>'
     doc += '<div id="lvlPanel" style="display:none"></div>'
     doc += '<div id="indPanel" style="display:none"></div>'
+    doc += '<div id="volPanel" style="display:none"></div>'
     doc += "</div>"
 
     # JS
@@ -4299,7 +4732,7 @@ def tech_page():
     doc += "var INSTS=" + inst_json + ";"
     doc += """
     function apiBase(){ var p=location.pathname; var i=p.indexOf('/stocktech'); return p.substring(0,i+10)+'/'; }
-""" + _ACCT_JS + _THR_JS + _LVL_JS + _SEC_JS + """
+""" + _ACCT_JS + _THR_JS + _LVL_JS + _SEC_JS + _VOLALERT_JS + """
     function fmt(v,d){ if(v==null||v==='') return '—'; var n=Number(v); if(isNaN(n)) return v; return n.toFixed(d==null?2:d); }
     function loadInst(){ var sel=document.getElementById('instSel'); INSTS.forEach(function(it){ var o=document.createElement('option'); o.value=it.symbol; o.textContent=it.name+' ('+it.symbol+')'; sel.appendChild(o); });
       // [2026-10-17] 恢复上次选中的标的(与多标页 techActiveSym 同思路): 原来刷新/从别的页面
@@ -4364,6 +4797,7 @@ def tech_page():
         if(!d.ok){ _allOK=false; var _tb=document.getElementById('tbl'); if(d.loading){ if(_tb)_tb.innerHTML='<div class="loading">⏳ 计算中…</div>'; _noData=false; return; } if(_tb)_tb.innerHTML='<div class=err>'+(d.error||'请求失败')+'</div>'; return; }
         _allOK = !d.loading && !(d.loading_periods&&d.loading_periods.length);   // 闭市保温停轮的"数据齐全"判据
         render(d);
+        try{ var _vm={}; _vm[sym]=d; volaCheck(_vm); }catch(e){}   // 成交量突增预警检测(四指数)
       }).catch(function(e){ try{document.getElementById('tbl').innerHTML='<div class=err>'+(e&&e.message||'请求失败')+'</div>';}catch(_){} })
         .then(function(){
           var was=_busy;
@@ -4535,6 +4969,19 @@ def tech_multi_page():
     .lvlbtn{border:1px dashed var(--border);border-radius:6px;padding:4px 12px;color:var(--muted);cursor:pointer;white-space:nowrap}
     .lvlbtn:hover{color:var(--accent);border-color:var(--accent)}
     #lvlPanel,#indPanel{position:fixed;z-index:1200;display:none;box-shadow:0 10px 28px rgba(0,0,0,.35)}
+    /* 2026-11-24 成交量突增预警: 红★ + 阈值设置浮层 */
+    .volstar{color:#e00;font-weight:700;font-size:15px;cursor:help;text-shadow:0 0 2px rgba(255,0,0,.3)}
+    #volPanel{position:fixed;z-index:1250;display:none;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;box-shadow:0 10px 28px rgba(0,0,0,.35);min-width:430px}
+    .vola-hd{font-weight:600;font-size:14px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center}
+    .vola-x{cursor:pointer;color:var(--muted);font-size:18px;line-height:1}
+    .vola-tip{color:var(--muted);font-size:12px;line-height:1.5;margin-bottom:8px;max-width:520px}
+    .vola-tb{width:100%;border-collapse:collapse;font-size:12px}
+    .vola-tb th,.vola-tb td{border:1px solid var(--border);padding:4px 5px;text-align:center}
+    .vola-tb th{color:var(--muted);font-weight:500}
+    .vola-sym{text-align:left;white-space:nowrap}
+    .vola-tb input{width:56px;text-align:center;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:inherit}
+    .vola-ft{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
+    .vola-ft button{cursor:pointer}
     .iplb{color:var(--muted);display:inline-block;width:62px}
     .ipn{width:46px;text-align:center;padding:3px 4px;font-size:12px}
     .iph{font-size:11px;margin-left:6px}
@@ -4624,11 +5071,14 @@ def tech_multi_page():
     #   回到"中间那一行的空白双击热区"(lvlZone/.lvlzone, 定义见 _SEC_JS); 顶栏只留 ⚙。
     doc += ('<div class="topbar" style="margin-bottom:8px">'
             '<h2 style="font-size:15px">📊 多标的同屏技术分析</h2>'
+            # 2026-11-24: 自选价位设置从"中间空白行双击"改为顶部按钮
+            '<span class="lvlbtn" onclick="lvlToggle(event)" title="自选价位设置：勾选/取消预设点位，或添加自定义价位">＋</span>'
             '<span class="lvlbtn" id="leftToggle" onclick="toggleLeft()" title="收起/展开左侧上证指数面板">◧ 收起左栏</span>'
             '<span class="lvlbtn indbtn" onclick="indToggle(event)" '
             'title="MACD / KDJ / BOLL / RSI 参数，以及 BOLL 显示哪条轨" aria-label="指标参数">'
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0 -1.51 1z"></path></svg></span>'
             '<span class="lvlbtn patmute" id="patMute" onclick="patMuteToggle(event)" title="预警声音开关">🔔</span>'
+            '<span class="lvlbtn" onclick="volaToggle(event)" title="成交量突增预警：四指数按周期设置百分比阈值，命中标红★并响铃">📈 量警</span>'
             '<span class="lvlbtn" id="patBadge" onclick="patBadgeClick(event)" title="形态预警：点击查看各合约形态数量(视为已读；再有新增会重新提醒)" style="display:none"></span>'
             '<span class="muted" id="updTime"></span>'
             '</div>')
@@ -4639,6 +5089,7 @@ def tech_multi_page():
     doc += '<div id="patDD"></div>'
     doc += '<div id="lvlPanel" style="display:none"></div>'
     doc += '<div id="indPanel" style="display:none"></div>'
+    doc += '<div id="volPanel" style="display:none"></div>'
     doc += '</div>'
     doc += "</div>"
 
@@ -4686,7 +5137,7 @@ def tech_multi_page():
     }
     // 初始应用收拢态(刷新后保持用户上次选择)
     (function(){ var lay=document.querySelector('.layout'); if(lay && _leftCollapsed) lay.classList.add('collapsed'); updateLeftToggle(); })();
-""" + _ACCT_JS + _THR_JS + _LVL_JS + _SEC_JS + """
+""" + _ACCT_JS + _THR_JS + _LVL_JS + _SEC_JS + _VOLALERT_JS + """
     function fmt(v,d){ if(v==null||v==='') return '—'; var n=Number(v); if(isNaN(n)) return v; return n.toFixed(d==null?2:d); }
     function roleClass(role){ return role==='support'?'sup':'pres'; }
     function hasData(d){ if(!d||!d.periods) return false; return PKEYS.some(function(k){ var pe=d.periods[k]; return pe && !pe.error; }); }
@@ -5079,9 +5530,7 @@ def tech_multi_page():
         return html+'<div class="nodata">'+ld+'</div>';
       }
       // 三模块布局(2026-09-12): 压力(绿) / 支撑(红) / 指标 —— 统一由 buildSections 生成
-      // 2026-09-18 用户要求: ＋/⚙ 那组按钮不再出现在表格区;
-      //   中间原位置【保留一行空白双击热区】(blankBar=true -> lvlZone()) —— 热区大、
-      //   位于屏幕中间, 双击同样弹出自选价位浮层。
+      // 2026-11-24 用户要求: 中间那行空白双击热区【整行移除】, 自选价位设置改为顶部 ＋ 按钮。
       html+=buildSections(d,PKEYS,PLABELS,dropLab,true);
       return html;
     }
@@ -5293,6 +5742,7 @@ def tech_multi_page():
         // 两侧都已渲染完 -> 逐行取两栏较大高度(绘制前生效), 使后续 section 起始位置一致
         _scheduleAlign();
         try{ patCheck(); }catch(e){}
+        try{ volaCheck(_data); }catch(e){}   // 成交量突增预警检测(四指数, _data 以 symbol 为键)
         try{ var ut=document.getElementById('updTime'); if(ut) ut.textContent='更新 '+new Date().toLocaleTimeString()+(ACCT?' · '+ACCT:''); }catch(e){}
         // 闭市保温评估(2026-10-26): 服务端判闭市 + 全部标的数据齐全 -> 停轮, 顶栏明示保温状态
         try{
@@ -5584,6 +6034,10 @@ def tech_multi_page():
       }catch(e){ return null; }
     }
     function patBeep(){                                 // 新增形态 -> 提示音; 冷却期内的新增【合并】为一次补响
+      // [2026-11-25] 闭市静默: 收盘后后端仍重算缓存, 形态数会抖动(如 day KDJ 由无到有) -> 被误判新增而响铃。
+      //   基线 _patPrev/_patSeen 在 patCheck 里照常刷新(不受此闸门影响), 故开市首拍不会因基线陈旧误报。
+      //   未读计数(_patUnread)也照常累计,只是不发声 —— 用户回看仍知道盘后发生了什么。
+      if(typeof _mktTrading!=='undefined' && _mktTrading===false) return;
       if(_patMute) return;
       if(_patPendT) return;                             // 已排定一次播报, 本次合并进去(不丢也不连响)
       var wait=PAT_COOLDOWN_MS-(Date.now()-_lastBeep);
@@ -5708,6 +6162,16 @@ def register_routes(app, slots, default_key, get_slot=None, make_slot=None):
     app.add_url_rule("/stocktech/multi/", view_func=tech_multi_page, methods=["GET"], strict_slashes=False)
     app.add_url_rule("/stocktech/static/<path:filename>", view_func=stock_serve_static, endpoint="stocktech_serve_static", methods=["GET"], strict_slashes=False)
     print("[技术分析模块] 路由已注册: /stocktech, /stocktech/multi, /stocktech/api/data, /stocktech/api/fut_months, /stocktech/api/pattern_total")
+    # 启动即把全部有效账号(含试用/专业版)连同到期时间载入内存能力表;
+    # 之后每次判定惰性 60s 刷新, 账号过期自动降级到腾讯, 无需重启。
+    _refresh_pro_accounts(force=True)
+    try:
+        _pro_n = sum(1 for v in _PRO_ACCT.values() if v.get("pro"))
+        print("[技术分析] 专业账号能力表: 共 %d 个有效账号, 其中专业版 %d 个" %
+              (len(_PRO_ACCT), _pro_n), flush=True)
+        _ensure_pro_slots()
+    except Exception:
+        pass
     # 启动即后台预热 K 线订阅(不等首个请求才触发), 使页面打开时数据已就绪、秒级返回
     _ensure_warm()
     # 形态总数聚合(网关导航徽标数据源): 15s 一拍读缓存, 零新增天勤负载

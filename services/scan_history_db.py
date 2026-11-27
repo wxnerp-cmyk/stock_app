@@ -541,7 +541,8 @@ def query_range_signals(start=None, end=None, period=None, side=None, limit=5000
         with conn.cursor() as cur:
             cur.execute(
                 f"""SELECT symbol, real_symbol, side, period, trigger_time, close_price,
-                           `change`, change_pct, signal_type, rule_name, signal_json
+                           `change`, change_pct, signal_type, rule_name, signal_json,
+                           scan_time
                     FROM t_scan_signal_history
                     WHERE {w}
                     {order_sql}
@@ -561,6 +562,15 @@ def query_range_signals(start=None, end=None, period=None, side=None, limit=5000
             sig = {}
         if not isinstance(sig, dict):
             sig = {}
+        # [2026-11-26] 检出时刻: scan_time=信号真正落库的时刻, 与 trigger_time(bar 起点)严格区分。
+        #   原先只有 MACD 幻影表 t_scan_edge_signal 带 detected_at; KDJ 幻影走正式信号表,
+        #   查询没取 scan_time -> 页面无法在触发时间下显示检出小字。此处补进 signal 对象,
+        #   前端仅对 phantom 信号展示, 普通金叉/死叉仍只显示触发时间(用户口径)。
+        if r[11] is not None:
+            try:
+                sig["detected_at"] = r[11].strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                sig["detected_at"] = str(r[11])
         tt = r[4]
         try:
             tt = tt.strftime("%Y-%m-%d %H:%M") if tt else None

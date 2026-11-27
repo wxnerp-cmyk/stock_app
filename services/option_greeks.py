@@ -17,6 +17,16 @@ RISK_FREE_RATE = 0.025
 # 当无法取得实时隐含波动率时，BS 希腊值使用的默认年化波动率。
 DEFAULT_VOL = 0.25
 
+# ===== [2026-11-12] 30 天固定期限平值隐波的统一生产口径 =====
+# 竞品 IVP「平值隐波(1个月滚动窗口)」要求分子(现值)与分母(历史每日序列)
+# 是【同一个指标】。历史回填(backfill_hiv --mode 30d)与实时扫描
+# (option_rate._compute_const30_iv) 必须共用这一组常量 + const30_iv()，
+# 否则期限/过滤规则各写一份就会产生系统性偏差(实测 CZCE.PX 偏差 16 个点)。
+CONST30_TARGET_DAYS = 30.0        # 目标剩余自然日(竞品「1个月滚动窗口」)
+CONST30_MODE = 'linear'           # 隐波按剩余天数线性插值(与竞品数值更接近)
+CONST30_MIN_DTE = 7.0             # 剩余自然日 <7 的档一律剔除: t→0 时 IV 反解失真
+CONST30_MAX_STEP = 0.08           # 相邻观测单日跳变上限(8 个隐波点), 超出视为数据异常
+
 
 # ===== 纯 Python Black-Scholes 实现（替代 tafunc/pandas，避免逐合约调用开销）=====
 # 说明：原实现每个合约调用 5~6 次 tafunc（pandas Series 包装），56 个行权价 × 双边
@@ -199,6 +209,110 @@ def compute_impv(S, opt_price, K, r, t, option_class, init_v=0.3):
         return best
     except Exception:
         return None
+
+
+def const_maturity_iv(points, target_days=30.0, mode="linear", min_dte=None):
+    """[2026-11-10] 固定期限平值隐波: 把同一天多个到期月的 ATM IV 插值到固定剩余天数。
+
+    points: [(dte_days, iv), ...]，dte_days=该合约距行权日的剩余自然日(>0)，iv 为小数。
+    mode: 'linear'    -> 隐波本身按剩余天数线性插值（与竞品数值更接近，默认）
+          'variance'  -> VIX 式总方差 sigma^2*T 线性插值后按目标期限开方
+    min_dte: [2026-11-12] 可选, 剔除剩余自然日 < min_dte 的临到期档。期权 t→0 时
+             「期权价微动 / BS 反解」会把 IV 放大到 60%~90% 的失真值；若该档与远月档
+             一起进插值, 权重可达 50%, 整条 30d 序列被污染(实测 CZCE.PX 影子表
+             23 次单日跳变>8点、峰值 43.5 点)。默认 None = 旧行为逐字不变；
+             生产 30d 口径一律走 const30_iv()。过滤后无有效档返回 None(不写伪值)。
+    只有 1 个到期月 / 无法夹住目标期限时退化为"最接近目标期限"的那一个（绝不外推）。
+
+    用途: 竞品「平值隐波(1个月滚动窗口)」是约 30 天固定期限，而"最临到期前月"的
+    剩余天数会在 30→0 天之间周期性变化，临到期几天的近月 IV 被压低且与历史不同期限，
+    导致 IVP 在换月相位上系统性偏差。实时扫描与历史回填必须共用本函数才有可比性。
+    """
+    pts = []
+    for item in points or []:
+        try:
+            d, v = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if d > 0 and v > 0 and math.isfinite(d) and math.isfinite(v):
+            if min_dte is not None and d < float(min_dte):
+                continue                       # 临到期失真档, 不参与插值
+            pts.append((d, v))
+    if not pts:
+        return None
+    pts.sort(key=lambda x: x[0])
+    if len(pts) == 1:
+        return pts[0][1]
+    # 同一期限多条(异常数据)取均值, 保持期限唯一
+    merged = []
+    for d, v in pts:
+        if merged and abs(merged[-1][0] - d) < 1e-9:
+            merged[-1] = (d, (merged[-1][1] + v) / 2.0)
+        else:
+            merged.append((d, v))
+    pts = merged
+    below = [p for p in pts if p[0] <= target_days]
+    above = [p for p in pts if p[0] > target_days]
+    if not below:
+        return pts[0][1]
+    if not above:
+        return pts[-1][1]
+    d1, v1 = below[-1]
+    d2, v2 = above[0]
+    if d2 <= d1:
+        return v1
+    w = (target_days - d1) / (d2 - d1)
+    if str(mode).lower().startswith("var"):
+        var1, var2 = v1 * v1 * d1 / 365.0, v2 * v2 * d2 / 365.0
+        var_t = var1 + w * (var2 - var1)
+        return math.sqrt(max(var_t, 0.0) / (target_days / 365.0))
+    return v1 + w * (v2 - v1)
+
+
+def const30_iv(points):
+    """[2026-11-12] 30 天固定期限平值隐波的【唯一生产口径】。
+
+    历史回填与实时现值都只准调本函数: 统一 target_days / mode / min_dte，
+    并剔除临到期失真档；无有效档返回 None, 由调用方跳过当日(绝不写伪值)。
+    ⚠️ 不要在本函数之外另写一组 (30.0, 'linear') 参数 —— 分子分母必须同一把尺子。
+    """
+    return const_maturity_iv(points, CONST30_TARGET_DAYS, CONST30_MODE,
+                             min_dte=CONST30_MIN_DTE)
+
+
+def const30_series_quality(series, max_step=None):
+    """[2026-11-12] 30d 日序列质量校验: [(day, iv), ...](按日升序) -> (clean, bad)。
+
+    识别【孤立尖峰】: 某日相对前一日跳变 > max_step(默认 8 个隐波点)，且次日又
+    跳回(或已是末日) —— 典型形态是临到期失真/坏 tick 冲高一天再回落。真实台阶
+    (跳上去后不回落)不会被误删。诊断样本: 玻璃 1 次、铁矿 0 次、CZCE.PX 23 次
+    且峰值 43.5 点, 该阈值只筛数据异常。末日尖峰危害最大(正是分位数的尾部)，
+    必须剔除。清洗仅用于影子表回填, 线上 legacy 主表不受影响。
+    bad 元素为 (day, value, reason), 供脚本打印证据。
+    """
+    lim = float(max_step if max_step is not None else CONST30_MAX_STEP)
+    vals, bad = [], []
+    for item in series or []:
+        try:
+            day, v = item[0], float(item[1])
+        except (TypeError, ValueError, IndexError):
+            bad.append((item, None, 'nan'))
+            continue
+        if not math.isfinite(v) or v <= 0:
+            bad.append((day, v, 'nonpos'))
+            continue
+        vals.append((day, v))
+    clean = []
+    n = len(vals)
+    for i, (day, v) in enumerate(vals):
+        dp = abs(v - vals[i - 1][1]) if i > 0 else 0.0
+        dn = abs(vals[i + 1][1] - v) if i + 1 < n else 0.0
+        spike = (i > 0 and dp > lim and (i + 1 >= n or dn > lim))
+        if spike:
+            bad.append((day, v, 'spike:%+.4f' % (v - vals[i - 1][1])))
+        else:
+            clean.append((day, v))
+    return clean, bad
 
 
 def compute_chain_greeks(S, strikes, r=RISK_FREE_RATE, v=DEFAULT_VOL, t=None,
